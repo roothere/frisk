@@ -198,12 +198,19 @@ pub fn print_clone_audit(report: &CloneAuditReport) {
     };
     println!("{}  [{}]", report.url.bold(), badge);
     println!(
-        "  Scanned:  {} text/config files, {} binary assets (out of {} tree entries) in {:.2}s",
+        "  Scanned:  {}/{} text/config files, {} binary assets ({} tree entries) in {:.2}s",
         report.scanned_files,
+        report.total_scannable_files,
         report.scanned_assets,
         report.total_files,
         report.duration_ms as f64 / 1000.0
     );
+    if report.partial_scan {
+        println!(
+            "  {} repo exceeded 250-file / 4 MiB cap (hooks, configs, scripts prioritized first)",
+            "Note (partial scan):".yellow()
+        );
+    }
     if let Some(meta) = &report.github_meta {
         println!(
             "  GitHub:   {}  ★{}  forks={}  age={:.1}d  fork={}  archived={}",

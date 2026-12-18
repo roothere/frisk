@@ -96,32 +96,49 @@ fn run_zizmor(repo: &Path, rev: &str, paths: &[&str]) -> Vec<Finding> {
     };
 
     if let Some(arr) = val.as_array() {
+        let mut critical_idents = Vec::new();
         let mut high = 0usize;
-        let mut med = 0usize;
         for item in arr {
+            let ident = item
+                .get("ident")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let sev = item
                 .pointer("/determinations/severity")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if sev.eq_ignore_ascii_case("High") || sev.eq_ignore_ascii_case("Critical") {
+            if matches!(
+                ident,
+                "template-injection" | "dangerous-triggers" | "unsecure-commands" | "bot-conditions"
+            ) && (sev.eq_ignore_ascii_case("High") || sev.eq_ignore_ascii_case("Critical"))
+            {
+                critical_idents.push(ident.to_string());
+            } else if sev.eq_ignore_ascii_case("High") || sev.eq_ignore_ascii_case("Critical") {
                 high += 1;
-            } else if sev.eq_ignore_ascii_case("Medium") {
-                med += 1;
             }
         }
-        if high > 0 || med > 0 {
+        if !critical_idents.is_empty() {
+            critical_idents.sort();
+            critical_idents.dedup();
+            return vec![Finding {
+                layer: "external:zizmor".into(),
+                code: "ZIZMOR_WORKFLOW_INJECTION".into(),
+                severity: Severity::Red,
+                title: format!(
+                    "zizmor flagged critical workflow risk: {}",
+                    critical_idents.join(", ")
+                ),
+                detail: format!("Scanned {} workflow file(s) in quarantine", extracted.len()),
+                file: paths.first().map(|s| s.to_string()),
+                line: None,
+                snippet: None,
+            }];
+        } else if high > 0 {
             return vec![Finding {
                 layer: "external:zizmor".into(),
                 code: "ZIZMOR_WORKFLOW_FINDING".into(),
-                severity: if high > 0 {
-                    Severity::Red
-                } else {
-                    Severity::Yellow
-                },
-                title: format!(
-                    "zizmor flagged {} high / {} medium workflow issue(s)",
-                    high, med
-                ),
+                severity: Severity::Yellow,
+                title: format!("zizmor flagged {} high-severity workflow finding(s)", high),
                 detail: format!("Scanned {} workflow file(s) in quarantine", extracted.len()),
                 file: paths.first().map(|s| s.to_string()),
                 line: None,
@@ -165,35 +182,60 @@ fn run_osv_scanner(repo: &Path, rev: &str, paths: &[&str]) -> Vec<Finding> {
         return Vec::new();
     };
 
-    let vuln_count: usize = val
-        .get("results")
-        .and_then(|r| r.as_array())
-        .map(|results| {
-            results
-                .iter()
-                .filter_map(|r| r.get("packages").and_then(|p| p.as_array()))
-                .flatten()
-                .filter_map(|pkg| pkg.get("vulnerabilities").and_then(|v| v.as_array()))
-                .map(|v| v.len())
-                .sum()
-        })
-        .unwrap_or(0);
+    let mut mal_ids: Vec<String> = Vec::new();
+    let mut cve_count = 0usize;
+    if let Some(results) = val.get("results").and_then(|r| r.as_array()) {
+        for r in results {
+            if let Some(pkgs) = r.get("packages").and_then(|p| p.as_array()) {
+                for pkg in pkgs {
+                    if let Some(vulns) = pkg.get("vulnerabilities").and_then(|v| v.as_array()) {
+                        for v in vulns {
+                            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            if id.starts_with("MAL-") {
+                                mal_ids.push(id.to_string());
+                            } else {
+                                cve_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    if vuln_count > 0 {
-        vec![Finding {
+    let mut out_findings = Vec::new();
+    if !mal_ids.is_empty() {
+        mal_ids.sort();
+        mal_ids.dedup();
+        out_findings.push(Finding {
             layer: "external:osv-scanner".into(),
-            code: "OSV_VULNERABILITY".into(),
+            code: "OSV_MALICIOUS_PACKAGE".into(),
             severity: Severity::Red,
             title: format!(
-                "osv-scanner detected {} known vulnerability/malware advisories",
-                vuln_count
+                "osv-scanner detected {} CONFIRMED MALICIOUS package(s): {}",
+                mal_ids.len(),
+                mal_ids.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
             ),
-            detail: format!("Scanned {} lockfile(s) in quarantine", extracted),
+            detail: format!("Matched OpenSSF Malicious Packages (MAL-*) across {} lockfile(s)", extracted),
             file: paths.first().map(|s| s.to_string()),
             line: None,
             snippet: None,
-        }]
-    } else {
-        Vec::new()
+        });
     }
+    if cve_count > 0 {
+        out_findings.push(Finding {
+            layer: "external:osv-scanner".into(),
+            code: "OSV_VULNERABILITY".into(),
+            severity: Severity::Yellow,
+            title: format!(
+                "osv-scanner detected {} known dependency vulnerability advisory(ies)",
+                cve_count
+            ),
+            detail: format!("Scanned {} lockfile(s) against OSV.dev in quarantine", extracted),
+            file: paths.first().map(|s| s.to_string()),
+            line: None,
+            snippet: None,
+        });
+    }
+    out_findings
 }

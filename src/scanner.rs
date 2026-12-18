@@ -88,6 +88,16 @@ struct CompiledRules {
     claude_hooks_json: Regex,
     whitespace_hidden_payload: Regex,
     script_content_hint: Regex,
+    js_obfuscator_ident: Regex,
+    hex_escape_cascade: Regex,
+    unicode_escape_cascade: Regex,
+    concat_evasion: Regex,
+    dynamic_new_function: Regex,
+    config_exec_or_net: Regex,
+    setup_py_exec: Regex,
+    setup_py_net: Regex,
+    build_rs_net_or_shell: Regex,
+    entropy_exec_trigger: Regex,
 }
 
 fn rules() -> &'static CompiledRules {
@@ -139,6 +149,50 @@ fn rules() -> &'static CompiledRules {
         .unwrap(),
         script_content_hint: Regex::new(
             r"(?i)(?:\beval\s*\(|\bexec\s*\(|\brequire\s*\(|\bchild_process\b|\bsubprocess\b|\bFunction\s*\(|\bBuffer\.from\b|\bprocess\.env\b|\bfetch\s*\(|\bcurl\s+https?://|\bpowershell\b|\bos\.system\b|#!/bin/(?:sh|bash|env))",
+        )
+        .unwrap(),
+        // Classic javascript-obfuscator (`_0x4f2a` style arrays/functions, >= 2 distinct tokens or array decl)
+        js_obfuscator_ident: Regex::new(
+            r"(?:\b(?:var|let|const|function)\s+_0x[0-9a-fA-F]{4,}\b|_0x[0-9a-fA-F]{4,}\s*\([^\n]{0,80}_0x[0-9a-fA-F]{4,})",
+        )
+        .unwrap(),
+        // Hex escape cascade: >= 10 consecutive \xNN escapes (e.g. `\x63\x68\x69\x6c\x64\x5f\x70\x72\x6f\x63`)
+        hex_escape_cascade: Regex::new(r"(?:\\x[0-9a-fA-F]{2}){10,}").unwrap(),
+        // Unicode escape cascade: >= 10 consecutive \uNNNN escapes
+        unicode_escape_cascade: Regex::new(r"(?:\\u[0-9a-fA-F]{4}){10,}").unwrap(),
+        // Split-string evasion of child_process / eval / execSync
+        concat_evasion: Regex::new(
+            r#"(?i)(?:['"]child_?['"]\s*\+\s*['"]_?process['"]|['"]ev['"]\s*\+\s*['"]al['"]|['"]exec['"]\s*\+\s*['"]Sync['"]|global(?:This)?\s*\[\s*['"]ev['"]\s*\+\s*['"]al['"]\s*\])"#,
+        )
+        .unwrap(),
+        // Lazarus-style dynamic Function constructor loader: `new Function("require", body)` or `Function.constructor(...)`
+        dynamic_new_function: Regex::new(
+            r#"(?:new\s+Function\s*\(\s*['"](?:require|global|process|module)['"]|Function\s*\(\s*['"]return\s+this['"]\s*\)\s*\(\s*\))"#,
+        )
+        .unwrap(),
+        // Bundler/config scripts (`postcss/vite/next/tailwind/webpack/babel.config.*`) calling child_process, eval, or remote fetch
+        config_exec_or_net: Regex::new(
+            r"(?:\bchild_process\b|\bexecSync\s*\(|\bspawnSync\s*\(|\beval\s*\(|new\s+Function\s*\(|\bhttps?\.(?:get|request)\s*\(\s*['\x22]https?://|\bfetch\s*\(\s*['\x22]https?://)",
+        )
+        .unwrap(),
+        // Python setup.py dangerous execution (RCE on `pip install`)
+        setup_py_exec: Regex::new(
+            r"(?:\bos\.system\s*\(|\bos\.popen\s*\(|\bsubprocess\.(?:Popen|run|call|check_output|check_call)\s*\([^\n]{0,120}(?:curl|wget|sh|bash|powershell|cmd|python|http)|\bexec\s*\(\s*(?:compile|open|urllib|requests|base64)|\beval\s*\()",
+        )
+        .unwrap(),
+        // Python setup.py outbound network call
+        setup_py_net: Regex::new(
+            r"(?:\burllib\.request\.urlopen\s*\(|\brequests\.(?:get|post)\s*\(|\bsocket\.create_connection\s*\()",
+        )
+        .unwrap(),
+        // Rust build.rs invoking downloaders/shells or opening raw sockets
+        build_rs_net_or_shell: Regex::new(
+            r#"(?:Command::new\s*\(\s*"(?:sh|bash|cmd|cmd\.exe|powershell|pwsh|curl|wget)"\s*\)|TcpStream::connect\s*\(|\b(?:reqwest|ureq)::(?:get|post)\s*\()"#,
+        )
+        .unwrap(),
+        // Lines combining decode/eval/exec with a high-entropy blob
+        entropy_exec_trigger: Regex::new(
+            r"(?i)(?:\beval\s*\(|\bexec\s*\(|new\s+Function\s*\(|b64decode|FromBase64String|Buffer\.from\s*\(|\batob\s*\()",
         )
         .unwrap(),
     })
@@ -774,6 +828,157 @@ pub fn analyze_payload_lines(
             );
         }
 
+        // 4o. JS obfuscator (`_0x4f2a` arrays/functions), split-string evasion, Lazarus `new Function("require", ...)`
+        let is_minified = path_low.ends_with(".min.js")
+            || path_low.ends_with(".min.mjs")
+            || path_low.ends_with(".min.css");
+        let is_code_file = is_script_or_code_ext(&path_low);
+
+        if is_code_file && !is_minified && !is_line_comment {
+            if r.js_obfuscator_ident.is_match(&al.content) {
+                push_unique(
+                    &mut findings,
+                    &mut emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "JS_OBFUSCATOR_PATTERN".into(),
+                        severity: Severity::Red,
+                        title: "JavaScript obfuscator (`_0x...`) identifier pattern detected".into(),
+                        detail: "Classic JS obfuscator patterns are a top indicator of hidden npm/repo droppers".into(),
+                        file: Some(al.file.clone()),
+                        line: Some(al.line_no),
+                        snippet: Some(sanitize_for_agent(&al.content, 140)),
+                    },
+                );
+            }
+
+            if r.concat_evasion.is_match(&al.content) || r.dynamic_new_function.is_match(&al.content) {
+                push_unique(
+                    &mut findings,
+                    &mut emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "OBFUSCATED_EXEC".into(),
+                        severity: Severity::Red,
+                        title: "String-concatenation evasion or dynamic Function loader detected".into(),
+                        detail: "Splitting `child_process`/`eval` or invoking `new Function('require', ...)` evades naive scanners".into(),
+                        file: Some(al.file.clone()),
+                        line: Some(al.line_no),
+                        snippet: Some(sanitize_for_agent(&al.content, 140)),
+                    },
+                );
+            }
+
+            // Hex / Unicode escape cascade (`\x63\x68\x69\x6c\x64...`)
+            if (r.hex_escape_cascade.is_match(&al.content) || r.unicode_escape_cascade.is_match(&al.content))
+                && !is_test_or_fixture_path(&path_low)
+            {
+                let in_sensitive = is_bundler_config(file_name)
+                    || file_name == "setup.py"
+                    || file_name == "build.rs"
+                    || r.entropy_exec_trigger.is_match(&al.content);
+                push_unique(
+                    &mut findings,
+                    &mut emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "HEX_ESCAPE_OBFUSCATION".into(),
+                        severity: if in_sensitive { Severity::Red } else { Severity::Yellow },
+                        title: "Long hex/unicode escape sequence cascade detected".into(),
+                        detail: "10+ consecutive \\xNN or \\uNNNN escapes often hide command/URL strings".into(),
+                        file: Some(al.file.clone()),
+                        line: Some(al.line_no),
+                        snippet: Some(sanitize_for_agent(&al.content, 140)),
+                    },
+                );
+            }
+
+            // High-entropy encoded blob paired with exec/eval/decode on the same line
+            if r.entropy_exec_trigger.is_match(&al.content) && has_high_entropy_blob(&al.content) {
+                push_unique(
+                    &mut findings,
+                    &mut emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "HIGH_ENTROPY_EXEC_BLOB".into(),
+                        severity: Severity::Red,
+                        title: "High-entropy encoded blob passed to eval/exec/decode".into(),
+                        detail: "120+ char high-entropy literal (Shannon >= 4.5 bits/char) next to dynamic execution".into(),
+                        file: Some(al.file.clone()),
+                        line: Some(al.line_no),
+                        snippet: Some(sanitize_for_agent(&al.content, 140)),
+                    },
+                );
+            }
+        }
+
+        // 4p. Auto-executed build / bundler / install script behavior (setup.py, build.rs, postcss/vite/next.config)
+        if !is_line_comment {
+            if is_bundler_config(file_name) && r.config_exec_or_net.is_match(&al.content) {
+                push_unique(
+                    &mut findings,
+                    &mut emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "CONFIG_SCRIPT_EXEC_OR_NET".into(),
+                        severity: Severity::Red,
+                        title: format!("Bundler/config file executes shell/eval or fetches URL: {}", al.file),
+                        detail: "CSS/JS bundler configs run automatically on dev/build and should not run child_process, eval, or remote HTTP".into(),
+                        file: Some(al.file.clone()),
+                        line: Some(al.line_no),
+                        snippet: Some(sanitize_for_agent(&al.content, 140)),
+                    },
+                );
+            } else if file_name == "setup.py" {
+                if r.setup_py_exec.is_match(&al.content) {
+                    push_unique(
+                        &mut findings,
+                        &mut emitted_dedup,
+                        Finding {
+                            layer: "payload".into(),
+                            code: "SETUP_PY_EXEC".into(),
+                            severity: Severity::Red,
+                            title: "setup.py executes shell command or dynamic eval/exec".into(),
+                            detail: "setup.py runs automatically during `pip install` — primary PyPI/GitHub RCE vector".into(),
+                            file: Some(al.file.clone()),
+                            line: Some(al.line_no),
+                            snippet: Some(sanitize_for_agent(&al.content, 140)),
+                        },
+                    );
+                } else if r.setup_py_net.is_match(&al.content) {
+                    push_unique(
+                        &mut findings,
+                        &mut emitted_dedup,
+                        Finding {
+                            layer: "payload".into(),
+                            code: "SETUP_PY_NETWORK".into(),
+                            severity: Severity::Yellow,
+                            title: "setup.py performs outbound network call".into(),
+                            detail: "Outbound HTTP/socket calls during Python package installation warrant review".into(),
+                            file: Some(al.file.clone()),
+                            line: Some(al.line_no),
+                            snippet: Some(sanitize_for_agent(&al.content, 140)),
+                        },
+                    );
+                }
+            } else if file_name == "build.rs" && r.build_rs_net_or_shell.is_match(&al.content) {
+                push_unique(
+                    &mut findings,
+                    &mut emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "BUILD_RS_NET_OR_SHELL".into(),
+                        severity: Severity::Red,
+                        title: "Cargo build.rs invokes shell/downloader or opens network connection".into(),
+                        detail: "build.rs runs automatically on `cargo check`/`cargo build` (and rust-analyzer!)".into(),
+                        file: Some(al.file.clone()),
+                        line: Some(al.line_no),
+                        snippet: Some(sanitize_for_agent(&al.content, 140)),
+                    },
+                );
+            }
+        }
+
         // 5. Private custom user rules from ~/.config/frisk/rules.toml
         for cr in custom_rules {
             if let Some(ref sub) = cr.path_substr {
@@ -1031,6 +1236,84 @@ pub fn detect_dep_manifests(changed: &[ChangedFile]) -> Vec<String> {
         }
     }
     manifests.into_iter().collect()
+}
+
+fn is_script_or_code_ext(path_low: &str) -> bool {
+    [
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".ps1",
+        ".rb", ".php", ".rs", ".go",
+    ]
+    .iter()
+    .any(|ext| path_low.ends_with(ext))
+}
+
+fn is_bundler_config(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "postcss.config.js"
+            | "postcss.config.mjs"
+            | "postcss.config.cjs"
+            | "postcss.config.ts"
+            | "vite.config.js"
+            | "vite.config.mjs"
+            | "vite.config.ts"
+            | "next.config.js"
+            | "next.config.mjs"
+            | "next.config.ts"
+            | "tailwind.config.js"
+            | "tailwind.config.mjs"
+            | "tailwind.config.ts"
+            | "webpack.config.js"
+            | "webpack.config.cjs"
+            | "babel.config.js"
+            | "babel.config.cjs"
+    )
+}
+
+fn is_test_or_fixture_path(path_low: &str) -> bool {
+    path_low.contains("/test/")
+        || path_low.contains("/tests/")
+        || path_low.contains("/testdata/")
+        || path_low.contains("/fixtures/")
+        || path_low.starts_with("tests/")
+        || path_low.starts_with("test/")
+}
+
+fn shannon_entropy(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    let bytes = s.as_bytes();
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut ent = 0.0;
+    for &c in &counts {
+        if c > 0 {
+            let p = c as f64 / len;
+            ent -= p * p.log2();
+        }
+    }
+    ent
+}
+
+fn has_high_entropy_blob(line: &str) -> bool {
+    // Check quoted/contiguous base64-like tokens >= 120 chars with entropy >= 4.5 bits/char
+    for tok in line.split(|c: char| {
+        c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | ')' | ',' | ';')
+    }) {
+        if tok.len() >= 120
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+            && shannon_entropy(tok) >= 4.5
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_pure_comment_line(path_low: &str, line: &str) -> bool {

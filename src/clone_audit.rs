@@ -29,7 +29,9 @@ pub struct CloneAuditReport {
     pub head_sha: Option<String>,
     pub head_commit: Option<CommitInfo>,
     pub total_files: usize,
+    pub total_scannable_files: usize,
     pub scanned_files: usize,
+    pub partial_scan: bool,
     pub scanned_assets: usize,
     pub github_meta: Option<GithubRepoMeta>,
     pub risk: RiskLevel,
@@ -245,12 +247,15 @@ fn audit_quarantined_repo(
 
     const MAX_SCANNED_TEXT_FILES: usize = 250;
     const MAX_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
+    let total_scannable_files = prioritized.len();
     let mut lines_buf: Vec<AddedLine> = Vec::new();
     let mut scanned_files = 0usize;
     let mut total_bytes = 0usize;
+    let mut hit_cap = total_scannable_files > MAX_SCANNED_TEXT_FILES;
 
     for (entry, _) in prioritized.into_iter().take(MAX_SCANNED_TEXT_FILES) {
         if total_bytes >= MAX_TOTAL_TEXT_BYTES {
+            hit_cap = true;
             break;
         }
         let Ok(bytes) = git::git_show_bytes(quarantine_dir, "HEAD", &entry.path) else {
@@ -311,7 +316,9 @@ fn audit_quarantined_repo(
         head_sha,
         head_commit,
         total_files: tree.len(),
+        total_scannable_files,
         scanned_files,
+        partial_scan: hit_cap,
         scanned_assets,
         github_meta,
         risk,
