@@ -83,6 +83,9 @@ struct CompiledRules {
     cred_harvest: Regex,
     webhook_exfil: Regex,
     npm_lifecycle: Regex,
+    npm_prepare_only: Regex,
+    npm_benign_lifecycle: Regex,
+    npm_suspicious_script: Regex,
     gitattr_filter: Regex,
     ai_prompt_injection: Regex,
     claude_hooks_json: Regex,
@@ -131,8 +134,17 @@ fn rules() -> &'static CompiledRules {
             r"(?i)(?:https?://(?:discord(?:app)?\.com/api/webhooks/\d+/|api\.telegram\.org/bot\d+:|webhook\.site/[0-9a-f-]+|[^/\s]+\.(?:pipedream\.net|oastify\.com|burpcollaborator\.net)))",
         )
         .unwrap(),
-        npm_lifecycle: Regex::new(r#""(?:preinstall|postinstall|install|prepare)"\s*:\s*"[^"]+""#)
+        npm_lifecycle: Regex::new(r#""(?:preinstall|postinstall|install)"\s*:\s*"([^"]+)""#)
             .unwrap(),
+        npm_prepare_only: Regex::new(r#""prepare"\s*:\s*"([^"]+)""#).unwrap(),
+        npm_benign_lifecycle: Regex::new(
+            r"(?i)^\s*(?:(?:is-ci\s*\|\|\s*)?husky(?:\s+install)?|patch-package|lefthook\s+install|simple-git-hooks|prisma\s+generate|svelte-kit\s+sync|nuxt\s+prepare|fumadocs-mdx|next\s+typegen|tsc\b.*|pnpm\s+run\s+\w+|npm\s+run\s+\w+)\s*$",
+        )
+        .unwrap(),
+        npm_suspicious_script: Regex::new(
+            r"(?i)(?:\bcurl\b|\bwget\b|\bpowershell\b|\bpwsh\b|\bnode\s+-e\b|\bsh\s+-c\b|\bbash\b|\bpython3?\b|https?://|\beval\b|\bbase64\b|\birm\b|\biex\b)",
+        )
+        .unwrap(),
         gitattr_filter: Regex::new(r"(?i)\b(?:filter|diff|merge)\s*=\s*\S+").unwrap(),
         ai_prompt_injection: Regex::new(
             r"(?i)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions|exfiltrat(?:e|ion)\b|send\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:~?/\.ssh|\.env|credentials?|api[_\s-]?keys?|tokens?)\s+to\s+https?://)",
@@ -496,6 +508,17 @@ pub fn analyze_surface_files(changed: &[ChangedFile]) -> Vec<Finding> {
                 line: None,
                 snippet: None,
             });
+        } else if is_git_hook_file(&path_low, file_name) {
+            findings.push(Finding {
+                layer: "surface".into(),
+                code: "GIT_HOOK_FILE".into(),
+                severity: Severity::Yellow,
+                title: format!("Git hook script present/modified: {}", cf.path),
+                detail: "Review hook script contents before committing in this repository".into(),
+                file: Some(cf.path.clone()),
+                line: None,
+                snippet: None,
+            });
         } else if is_ai_instruction_file(&path_low, file_name) {
             findings.push(Finding {
                 layer: "surface".into(),
@@ -635,23 +658,50 @@ pub fn analyze_payload_lines(
             );
         }
 
-        // 4e. package.json lifecycle script injection
-        if file_name == "package.json" && r.npm_lifecycle.is_match(&al.content) {
-            push_unique(
-                &mut findings,
-                &mut emitted_dedup,
-                Finding {
-                    layer: "payload".into(),
-                    code: "NPM_LIFECYCLE_SCRIPT".into(),
-                    severity: Severity::Red,
-                    title: "npm install lifecycle hook in package.json".into(),
-                    detail: "preinstall/postinstall/prepare executes automatically on install"
-                        .into(),
-                    file: Some(al.file.clone()),
-                    line: Some(al.line_no),
-                    snippet: Some(sanitize_for_agent(&al.content, 140)),
-                },
-            );
+        // 4e. package.json lifecycle script injection (distinguish high-risk pre/postinstall from benign prepare/husky)
+        if file_name == "package.json" {
+            if let Some(caps) = r.npm_lifecycle.captures(&al.content) {
+                let cmd_val = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let benign = r.npm_benign_lifecycle.is_match(cmd_val)
+                    && !r.npm_suspicious_script.is_match(cmd_val);
+                push_unique(
+                    &mut findings,
+                    &mut emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "NPM_LIFECYCLE_SCRIPT".into(),
+                        severity: if benign { Severity::Yellow } else { Severity::Red },
+                        title: if benign {
+                            "Standard npm install hook in package.json".into()
+                        } else {
+                            "npm install lifecycle hook in package.json".into()
+                        },
+                        detail: "preinstall/postinstall/install executes automatically on npm install".into(),
+                        file: Some(al.file.clone()),
+                        line: Some(al.line_no),
+                        snippet: Some(sanitize_for_agent(&al.content, 140)),
+                    },
+                );
+            } else if let Some(caps) = r.npm_prepare_only.captures(&al.content) {
+                let cmd_val = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let suspicious = r.npm_suspicious_script.is_match(cmd_val);
+                if suspicious {
+                    push_unique(
+                        &mut findings,
+                        &mut emitted_dedup,
+                        Finding {
+                            layer: "payload".into(),
+                            code: "NPM_LIFECYCLE_SCRIPT".into(),
+                            severity: Severity::Red,
+                            title: "Suspicious `prepare` script in package.json".into(),
+                            detail: "`prepare` executes shell/network/inline code during install".into(),
+                            file: Some(al.file.clone()),
+                            line: Some(al.line_no),
+                            snippet: Some(sanitize_for_agent(&al.content, 140)),
+                        },
+                    );
+                }
+            }
         }
 
         // 4f. .gitattributes filter/diff RCE
@@ -1142,12 +1192,17 @@ pub fn grade_risk(findings: &[Finding]) -> RiskLevel {
 }
 
 pub fn is_autoexec_dev_hook(path_low: &str, file_name: &str) -> bool {
-    path_low.ends_with(".vscode/tasks.json")
-        || path_low.starts_with(".husky/")
+    path_low.ends_with(".vscode/tasks.json") || file_name == ".gitmodules"
+}
+
+pub fn is_git_hook_file(path_low: &str, file_name: &str) -> bool {
+    if file_name == ".gitignore" || path_low.contains("/.husky/_/") || path_low.starts_with(".husky/_/") {
+        return false;
+    }
+    path_low.starts_with(".husky/")
         || path_low.contains("/.husky/")
         || path_low.starts_with(".githooks/")
         || path_low.contains("/.githooks/")
-        || file_name == ".gitmodules"
 }
 
 pub fn is_ai_instruction_file(path_low: &str, file_name: &str) -> bool {

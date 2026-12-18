@@ -122,13 +122,15 @@ fn run_zizmor(repo: &Path, rev: &str, paths: &[&str]) -> Vec<Finding> {
             critical_idents.dedup();
             return vec![Finding {
                 layer: "external:zizmor".into(),
-                code: "ZIZMOR_WORKFLOW_INJECTION".into(),
-                severity: Severity::Red,
+                code: "ZIZMOR_WORKFLOW_RISK".into(),
+                // GitHub Actions workflows execute on GitHub CI runners, not on local clone —
+                // surface as Yellow advisory so clean OSS repos (e.g. ripgrep/zod) are not false-blocked.
+                severity: Severity::Yellow,
                 title: format!(
-                    "zizmor flagged critical workflow risk: {}",
+                    "zizmor flagged CI workflow risk: {}",
                     critical_idents.join(", ")
                 ),
-                detail: format!("Scanned {} workflow file(s) in quarantine", extracted.len()),
+                detail: format!("Scanned {} workflow file(s) in quarantine (runs on GitHub CI, not local clone)", extracted.len()),
                 file: paths.first().map(|s| s.to_string()),
                 line: None,
                 snippet: None,
@@ -138,7 +140,7 @@ fn run_zizmor(repo: &Path, rev: &str, paths: &[&str]) -> Vec<Finding> {
                 layer: "external:zizmor".into(),
                 code: "ZIZMOR_WORKFLOW_FINDING".into(),
                 severity: Severity::Yellow,
-                title: format!("zizmor flagged {} high-severity workflow finding(s)", high),
+                title: format!("zizmor flagged {} high-severity CI workflow finding(s)", high),
                 detail: format!("Scanned {} workflow file(s) in quarantine", extracted.len()),
                 file: paths.first().map(|s| s.to_string()),
                 line: None,

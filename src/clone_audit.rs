@@ -210,6 +210,17 @@ fn audit_quarantined_repo(
                 line: None,
                 snippet: None,
             });
+        } else if scanner::is_git_hook_file(&path_low, file_name) {
+            findings.push(Finding {
+                layer: "surface".into(),
+                code: "GIT_HOOK_FILE".into(),
+                severity: Severity::Yellow,
+                title: format!("Git hook script present in repo: {}", cf.path),
+                detail: "Review hook script contents before committing in this repository".into(),
+                file: Some(cf.path.clone()),
+                line: None,
+                snippet: None,
+            });
         } else if scanner::is_ai_instruction_file(&path_low, file_name) {
             findings.push(Finding {
                 layer: "surface".into(),
