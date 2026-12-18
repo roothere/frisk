@@ -1,0 +1,819 @@
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use frisk::{
+    ai,
+    clone_audit::{self, CloneAuditOptions},
+    config, git, hook,
+    ledger::{self, LedgerAction, LedgerEntry},
+    mcp, output,
+    scanner::{self, RepoReport, RiskLevel, ScanOptions},
+};
+use owo_colors::OwoColorize;
+use rayon::prelude::*;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "frisk",
+    version,
+    about = "Pat down every GitHub repo before your AI agent clones or pulls it — PreToolUse hook, built-in MCP server, and pre-pull supply-chain quarantine"
+)]
+struct Cli {
+    /// Path to config.toml (defaults to ~/.config/frisk/config.toml or FRISK_CONFIG)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Override workspace root directories to scan (can be passed multiple times)
+    #[arg(long = "root", global = true)]
+    roots: Vec<PathBuf>,
+
+    /// Include personal/own repositories too (normally auto-skipped)
+    #[arg(long, global = true)]
+    all: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run as a PreToolUse hook (reads tool-call JSON on stdin; blocks malicious git clone/pull)
+    Hook {
+        /// Also block YELLOW repositories (cooling/fresh/agent-config) in addition to RED
+        #[arg(long)]
+        strict: bool,
+        /// Skip GitHub API metadata lookup during clone interception
+        #[arg(long)]
+        no_github_meta: bool,
+    },
+    /// Install `frisk hook` into AI coding agent settings (Claude Code, Gemini CLI)
+    InstallHooks {
+        /// Install into ~/.claude/settings.json
+        #[arg(long)]
+        claude: bool,
+        /// Install into ~/.gemini/settings.json
+        #[arg(long)]
+        gemini: bool,
+        /// Install into all supported agent configs
+        #[arg(long)]
+        all_agents: bool,
+        /// Register hook with `--strict` (block YELLOW as well as RED)
+        #[arg(long)]
+        strict: bool,
+        /// Preview changes without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Start the built-in zero-dependency stdio MCP server for AI coding agents
+    Mcp,
+    /// Quarantine-audit a remote Git repo via `--no-checkout` and clone ONLY if clean
+    Clone {
+        /// Remote Git URL or GitHub owner/repo shorthand
+        url: String,
+        /// Target local directory (defaults to repo name in current directory)
+        dest: Option<PathBuf>,
+        /// Audit in quarantine and print verdict without checking out any files
+        #[arg(long)]
+        audit_only: bool,
+        /// Allow checkout on YELLOW findings
+        #[arg(long)]
+        allow_yellow: bool,
+        /// Allow checkout even on RED findings (dangerous — manual override only)
+        #[arg(long)]
+        force: bool,
+        /// Skip GitHub API reputation/star-farm check
+        #[arg(long)]
+        no_github_meta: bool,
+        /// Run external scanners (zizmor / osv-scanner) if installed on PATH
+        #[arg(long)]
+        external: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Initialize ~/.config/frisk/config.toml and auto-detect your GitHub owner handle
+    Init {
+        /// Overwrite existing config file
+        #[arg(long)]
+        force: bool,
+        /// Cooldown window in hours before fresh commits turn GREEN (default: 72)
+        #[arg(long, default_value_t = 72)]
+        cooldown: u64,
+    },
+    /// Discover repositories and show tracked OSS vs auto-skipped personal/local repos
+    Scan {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Parallel hardened fetch + multi-layer pre-pull security scan across tracked OSS repos
+    Check {
+        /// Skip network fetch and scan already-fetched refs offline
+        #[arg(long)]
+        no_fetch: bool,
+        /// Override cooldown window in hours (0 disables cooldown check)
+        #[arg(long)]
+        cooldown: Option<u64>,
+        /// Parallel worker threads
+        #[arg(long, short = 'j')]
+        jobs: Option<usize>,
+        /// Run external scanners (zizmor / osv-scanner) if installed on PATH
+        #[arg(long)]
+        external: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Filter to specific repo names
+        repos: Vec<String>,
+    },
+    /// Inspect detailed findings, incoming commits, and flagged diff hunks for one repository
+    Inspect {
+        /// Repository folder name (or substring)
+        repo: String,
+        /// Skip network fetch before inspecting
+        #[arg(long)]
+        no_fetch: bool,
+        /// Override cooldown window in hours
+        #[arg(long)]
+        cooldown: Option<u64>,
+        /// Include raw diff excerpt for flagged files
+        #[arg(long)]
+        diff: bool,
+        /// Run external scanners (zizmor / osv-scanner) if installed
+        #[arg(long)]
+        external: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask a BYO OpenAI-compatible LLM to explain flagged findings/hunks for one repository
+    Explain {
+        /// Repository folder name (or substring)
+        repo: String,
+        /// Skip network fetch before explaining
+        #[arg(long)]
+        no_fetch: bool,
+        /// Override cooldown window in hours
+        #[arg(long)]
+        cooldown: Option<u64>,
+    },
+    /// Safely fast-forward pull GREEN repos (or explicitly approved repos) with hooks disabled
+    Pull {
+        /// Pull all repositories graded GREEN
+        #[arg(long)]
+        green: bool,
+        /// Allow pulling explicitly named YELLOW repositories
+        #[arg(long)]
+        allow_yellow: bool,
+        /// Allow pulling explicitly named RED repositories (dangerous)
+        #[arg(long)]
+        force: bool,
+        /// Skip network fetch and merge already-fetched upstream
+        #[arg(long)]
+        no_fetch: bool,
+        /// Override cooldown window in hours
+        #[arg(long)]
+        cooldown: Option<u64>,
+        /// Parallel worker threads for pre-pull scan
+        #[arg(long, short = 'j')]
+        jobs: Option<usize>,
+        /// Preview what would be pulled without mutating any repository
+        #[arg(long)]
+        dry_run: bool,
+        /// Specific repository names to pull
+        repos: Vec<String>,
+    },
+    /// Roll back a previous pull using the local SHA ledger
+    Undo {
+        /// Repository name to roll back (omit when using --last)
+        repo: Option<String>,
+        /// Roll back the single most recent pull in the ledger
+        #[arg(long)]
+        last: bool,
+        /// Force hard reset even if working tree is dirty or HEAD moved
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show recent pull / undo ledger entries
+    History {
+        /// Number of recent entries to show
+        #[arg(long, short = 'n', default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("{} {:#}", "error:".red().bold(), err);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    let (mut cfg, cfg_path, cfg_exists) = config::load_config(cli.config.as_deref())?;
+
+    if !cli.roots.is_empty() {
+        cfg.roots = cli.roots.clone();
+    }
+
+    match cli.command {
+        Commands::Hook {
+            strict,
+            no_github_meta,
+        } => {
+            let outcome = hook::run_pretool_hook(
+                &cfg,
+                strict,
+                !no_github_meta && cfg.check_github_meta,
+            )?;
+            if let Some(json_out) = outcome.decision_json {
+                println!("{json_out}");
+            }
+            if let Some(note) = outcome.stderr_note {
+                eprintln!("{note}");
+            }
+            if outcome.blocked {
+                Ok(ExitCode::from(2))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::InstallHooks {
+            claude,
+            gemini,
+            all_agents,
+            strict,
+            dry_run,
+        } => {
+            let do_claude = all_agents || claude || (!claude && !gemini);
+            let do_gemini = all_agents || gemini;
+            let logs = hook::install_agent_hooks(do_claude, do_gemini, strict, dry_run)?;
+            for line in logs {
+                println!("{line}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Mcp => {
+            mcp::run_stdio_server(&cfg)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Clone {
+            url,
+            dest,
+            audit_only,
+            allow_yellow,
+            force,
+            no_github_meta,
+            external,
+            json,
+        } => {
+            let opts = CloneAuditOptions {
+                check_github_meta: !no_github_meta && cfg.check_github_meta,
+                run_external: external || cfg.external_scanners,
+            };
+
+            if audit_only {
+                let report = clone_audit::audit_url(&url, &opts)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    output::print_clone_audit(&report);
+                }
+                return Ok(risk_exit_code(report.risk));
+            }
+
+            let target = match dest {
+                Some(p) => p,
+                None => {
+                    let rem = git::parse_remote_url(&url);
+                    let name = rem.repo.unwrap_or_else(|| "repo".into());
+                    std::env::current_dir()?.join(name)
+                }
+            };
+
+            let (report, cloned) =
+                clone_audit::safe_clone(&url, &target, &opts, allow_yellow, force)?;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "cloned": cloned,
+                        "dest": target.display().to_string(),
+                        "report": report
+                    }))?
+                );
+            } else {
+                output::print_clone_audit(&report);
+                if cloned {
+                    println!(
+                        "\n{} cloned cleanly into {}",
+                        "CLONED".green().bold(),
+                        target.display()
+                    );
+                } else {
+                    println!(
+                        "\n{} checkout blocked ({:?}) — zero files written to {}",
+                        "BLOCKED".red().bold(),
+                        report.risk,
+                        target.display()
+                    );
+                }
+            }
+
+            if cloned {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(risk_exit_code(report.risk))
+            }
+        }
+
+        Commands::Init { force, cooldown } => {
+            if cfg_exists && !force {
+                return Err(anyhow!(
+                    "config already exists at {} (pass --force to overwrite)",
+                    cfg_path.display()
+                ));
+            }
+            let roots = if !cfg.roots.is_empty() {
+                cfg.roots.clone()
+            } else {
+                vec![std::env::current_dir()?]
+            };
+            let own_owners = config::detect_own_owners();
+            let new_cfg = config::Config {
+                roots,
+                own_owners: own_owners.clone(),
+                cooldown_hours: cooldown,
+                ..config::Config::default()
+            };
+            config::save_config(&new_cfg, &cfg_path)?;
+            println!(
+                "{} {}",
+                "Initialized config:".green().bold(),
+                cfg_path.display()
+            );
+            println!("  roots:      {:?}", new_cfg.roots);
+            println!(
+                "  own_owners: {:?} (auto-skipped unless in `include`)",
+                own_owners
+            );
+            println!("  cooldown:   {}h", new_cfg.cooldown_hours);
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Scan { json } => {
+            let roots = resolve_roots(&cfg)?;
+            let repos = git::discover_repos(&roots, &cfg, cli.all);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&repos)?);
+            } else {
+                output::print_scan_table(&repos);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Check {
+            no_fetch,
+            cooldown,
+            jobs,
+            external,
+            json,
+            repos: filter,
+        } => {
+            let roots = resolve_roots(&cfg)?;
+            let tracked = select_tracked_repos(&roots, &cfg, cli.all, &filter);
+            if tracked.is_empty() {
+                if json {
+                    println!("[]");
+                } else {
+                    println!(
+                        "No tracked OSS repositories found in {:?}. Run `frisk scan` or `frisk init --root <dir>`.",
+                        roots
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let opts = ScanOptions {
+                fetch: !no_fetch,
+                cooldown_hours: cooldown.unwrap_or(cfg.cooldown_hours),
+                run_external: external || cfg.external_scanners,
+            };
+            let start = Instant::now();
+            let reports = run_parallel_scans(&tracked, &opts, jobs.unwrap_or(cfg.jobs));
+            let elapsed_ms = start.elapsed().as_millis();
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+            } else {
+                output::print_check_table(&reports, elapsed_ms);
+            }
+
+            let has_red = reports
+                .iter()
+                .any(|r| matches!(r.risk, RiskLevel::Red | RiskLevel::Error));
+            let has_yellow = reports.iter().any(|r| r.risk == RiskLevel::Yellow);
+
+            if has_red {
+                Ok(ExitCode::from(3))
+            } else if has_yellow {
+                Ok(ExitCode::from(2))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::Inspect {
+            repo,
+            no_fetch,
+            cooldown,
+            diff,
+            external,
+            json,
+        } => {
+            let roots = resolve_roots(&cfg)?;
+            let target = find_single_repo(&roots, &cfg, cli.all, &repo)?;
+            let opts = ScanOptions {
+                fetch: !no_fetch,
+                cooldown_hours: cooldown.unwrap_or(cfg.cooldown_hours),
+                run_external: external || cfg.external_scanners,
+            };
+            let report = scanner::scan_repo(&target, &opts);
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let diff_text = if diff {
+                    build_flagged_diff(&report, 16_000)
+                } else {
+                    None
+                };
+                output::print_inspect(&report, diff_text.as_deref());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Explain {
+            repo,
+            no_fetch,
+            cooldown,
+        } => {
+            let roots = resolve_roots(&cfg)?;
+            let target = find_single_repo(&roots, &cfg, cli.all, &repo)?;
+            let opts = ScanOptions {
+                fetch: !no_fetch,
+                cooldown_hours: cooldown.unwrap_or(cfg.cooldown_hours),
+                run_external: cfg.external_scanners,
+            };
+            let report = scanner::scan_repo(&target, &opts);
+            output::print_inspect(&report, None);
+            if report.risk == RiskLevel::UpToDate {
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!("\n{}", "AI Security Verdict:".cyan().bold());
+            let verdict = ai::explain_report(&report, &cfg.ai)?;
+            println!("{verdict}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Pull {
+            green,
+            allow_yellow,
+            force,
+            no_fetch,
+            cooldown,
+            jobs,
+            dry_run,
+            repos: filter,
+        } => {
+            if !green && filter.is_empty() {
+                return Err(anyhow!(
+                    "specify `--green` to pull all GREEN repos, or pass explicit repository name(s)"
+                ));
+            }
+            let roots = resolve_roots(&cfg)?;
+            let tracked = select_tracked_repos(&roots, &cfg, cli.all, &filter);
+            let opts = ScanOptions {
+                fetch: !no_fetch,
+                cooldown_hours: cooldown.unwrap_or(cfg.cooldown_hours),
+                run_external: cfg.external_scanners,
+            };
+            let reports = run_parallel_scans(&tracked, &opts, jobs.unwrap_or(cfg.jobs));
+
+            let mut pulled = 0usize;
+            let mut skipped = 0usize;
+            let mut failed = 0usize;
+
+            for r in &reports {
+                if r.risk == RiskLevel::UpToDate {
+                    continue;
+                }
+                if r.risk == RiskLevel::Error {
+                    eprintln!(
+                        "{} {}: {}",
+                        "ERR".magenta().bold(),
+                        r.name,
+                        r.error.as_deref().unwrap_or("unknown")
+                    );
+                    failed += 1;
+                    continue;
+                }
+
+                let explicit_target = !filter.is_empty();
+                let allowed = match r.risk {
+                    RiskLevel::Green => true,
+                    RiskLevel::Yellow => explicit_target && (allow_yellow || force),
+                    RiskLevel::Red => explicit_target && force,
+                    _ => false,
+                };
+
+                if !allowed {
+                    println!(
+                        "{} {} ({:?}) — blocked by frisk (inspect first)",
+                        "SKIP".yellow().bold(),
+                        r.name,
+                        r.risk
+                    );
+                    skipped += 1;
+                    continue;
+                }
+
+                if r.dirty {
+                    println!(
+                        "{} {} — working tree is dirty; commit/stash local changes first",
+                        "SKIP".yellow().bold(),
+                        r.name
+                    );
+                    skipped += 1;
+                    continue;
+                }
+
+                let (Some(before_sha), Some(up_ref), Some(after_sha)) =
+                    (&r.head_sha, &r.upstream_ref, &r.upstream_sha)
+                else {
+                    skipped += 1;
+                    continue;
+                };
+
+                if dry_run {
+                    println!(
+                        "{} {} ({:?}): {} -> {} ({} commits)",
+                        "DRY-RUN".cyan().bold(),
+                        r.name,
+                        r.risk,
+                        &before_sha[..before_sha.len().min(7)],
+                        &after_sha[..after_sha.len().min(7)],
+                        r.behind
+                    );
+                    continue;
+                }
+
+                match git::safe_ff_merge(Path::new(&r.path), up_ref) {
+                    Ok(()) => {
+                        let entry = LedgerEntry {
+                            timestamp: Utc::now(),
+                            action: LedgerAction::Pull,
+                            repo_name: r.name.clone(),
+                            repo_path: r.path.clone(),
+                            branch: r.branch.clone(),
+                            upstream_ref: Some(up_ref.clone()),
+                            before_sha: before_sha.clone(),
+                            after_sha: after_sha.clone(),
+                            risk: format!("{:?}", r.risk).to_lowercase(),
+                        };
+                        ledger::append_entry(&entry)?;
+                        println!(
+                            "{} {} ({} -> {}, {} commits)",
+                            "PULLED".green().bold(),
+                            r.name.bold(),
+                            &before_sha[..before_sha.len().min(7)],
+                            &after_sha[..after_sha.len().min(7)],
+                            r.behind
+                        );
+                        if !r.deps_changed.is_empty() {
+                            println!(
+                                "   {} {} — run your package manager manually (never auto-executed)",
+                                "deps changed:".yellow(),
+                                r.deps_changed.join(", ")
+                            );
+                        }
+                        pulled += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("{} {}: {e}", "FAIL".red().bold(), r.name);
+                        failed += 1;
+                    }
+                }
+            }
+
+            if !dry_run {
+                println!(
+                    "\nSummary: {} pulled, {} blocked/skipped, {} failed",
+                    pulled.to_string().green().bold(),
+                    skipped.to_string().yellow(),
+                    failed.to_string().red()
+                );
+            }
+
+            if failed > 0 {
+                Ok(ExitCode::from(1))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::Undo { repo, last, force } => {
+            if !last && repo.is_none() {
+                return Err(anyhow!("specify `<repo>` or `--last`"));
+            }
+            let entries = ledger::read_entries()?;
+            let target =
+                ledger::find_undo_candidate(&entries, if last { None } else { repo.as_deref() })
+                    .ok_or_else(|| anyhow!("no eligible pull entry found in ledger to undo"))?;
+
+            git::safe_reset_hard(
+                Path::new(&target.repo_path),
+                &target.before_sha,
+                Some(&target.after_sha),
+                force,
+            )?;
+
+            let undo_entry = LedgerEntry {
+                timestamp: Utc::now(),
+                action: LedgerAction::Undo,
+                repo_name: target.repo_name.clone(),
+                repo_path: target.repo_path.clone(),
+                branch: target.branch.clone(),
+                upstream_ref: target.upstream_ref.clone(),
+                before_sha: target.after_sha.clone(),
+                after_sha: target.before_sha.clone(),
+                risk: "undo".into(),
+            };
+            ledger::append_entry(&undo_entry)?;
+
+            println!(
+                "{} {} rolled back {} -> {}",
+                "UNDONE".yellow().bold(),
+                target.repo_name.bold(),
+                &target.after_sha[..target.after_sha.len().min(7)],
+                &target.before_sha[..target.before_sha.len().min(7)]
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::History { limit, json } => {
+            let entries = ledger::read_entries()?;
+            if json {
+                let slice: Vec<&LedgerEntry> = entries.iter().rev().take(limit).collect();
+                println!("{}", serde_json::to_string_pretty(&slice)?);
+            } else {
+                output::print_history(&entries, limit);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn risk_exit_code(risk: RiskLevel) -> ExitCode {
+    match risk {
+        RiskLevel::Red | RiskLevel::Error => ExitCode::from(3),
+        RiskLevel::Yellow => ExitCode::from(2),
+        RiskLevel::Green | RiskLevel::UpToDate => ExitCode::SUCCESS,
+    }
+}
+
+fn resolve_roots(cfg: &config::Config) -> Result<Vec<PathBuf>> {
+    if !cfg.roots.is_empty() {
+        return Ok(cfg.roots.clone());
+    }
+    Ok(vec![std::env::current_dir()?])
+}
+
+fn select_tracked_repos(
+    roots: &[PathBuf],
+    cfg: &config::Config,
+    include_all: bool,
+    filter: &[String],
+) -> Vec<git::DiscoveredRepo> {
+    let discovered = git::discover_repos(roots, cfg, include_all);
+    let filter_low: Vec<String> = filter.iter().map(|s| s.trim().to_lowercase()).collect();
+
+    discovered
+        .into_iter()
+        .filter(|r| r.disposition == git::RepoDisposition::Tracked)
+        .filter(|r| {
+            if filter_low.is_empty() {
+                true
+            } else {
+                let name = r.name.to_lowercase();
+                filter_low.iter().any(|f| name == *f || name.contains(f))
+            }
+        })
+        .collect()
+}
+
+fn find_single_repo(
+    roots: &[PathBuf],
+    cfg: &config::Config,
+    include_all: bool,
+    query: &str,
+) -> Result<git::DiscoveredRepo> {
+    let q = query.trim().to_lowercase();
+    let discovered = git::discover_repos(roots, cfg, include_all);
+    if let Some(exact) = discovered.iter().find(|r| r.name.to_lowercase() == q) {
+        return Ok(exact.clone());
+    }
+    let matches: Vec<&git::DiscoveredRepo> = discovered
+        .iter()
+        .filter(|r| r.name.to_lowercase().contains(&q))
+        .collect();
+    match matches.len() {
+        0 => Err(anyhow!(
+            "repository matching '{}' not found in {:?}",
+            query,
+            roots
+        )),
+        1 => Ok(matches[0].clone()),
+        _ => {
+            let names: Vec<&str> = matches.iter().map(|r| r.name.as_str()).collect();
+            Err(anyhow!(
+                "ambiguous repository '{}': matches {:?}",
+                query,
+                names
+            ))
+        }
+    }
+}
+
+fn run_parallel_scans(
+    repos: &[git::DiscoveredRepo],
+    opts: &ScanOptions,
+    jobs: usize,
+) -> Vec<RepoReport> {
+    let threads = jobs.clamp(1, 32);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("failed to build rayon thread pool");
+
+    let mut reports: Vec<RepoReport> = pool.install(|| {
+        repos
+            .par_iter()
+            .map(|r| scanner::scan_repo(r, opts))
+            .collect()
+    });
+
+    reports.sort_by(|a, b| {
+        let rank = |lvl: RiskLevel| match lvl {
+            RiskLevel::Red => 0,
+            RiskLevel::Error => 1,
+            RiskLevel::Yellow => 2,
+            RiskLevel::Green => 3,
+            RiskLevel::UpToDate => 4,
+        };
+        rank(a.risk)
+            .cmp(&rank(b.risk))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    reports
+}
+
+fn build_flagged_diff(report: &RepoReport, max_chars: usize) -> Option<String> {
+    let (Some(h), Some(u)) = (&report.head_sha, &report.upstream_sha) else {
+        return None;
+    };
+    let mut files: Vec<String> = report
+        .findings
+        .iter()
+        .filter_map(|f| f.file.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if files.is_empty() {
+        files = report
+            .changed_files
+            .iter()
+            .take(5)
+            .map(|c| c.path.clone())
+            .collect();
+    }
+    if files.is_empty() {
+        return None;
+    }
+    git::raw_diff_for_files(Path::new(&report.path), h, u, &files, max_chars).ok()
+}
