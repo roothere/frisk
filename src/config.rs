@@ -193,16 +193,27 @@ pub fn load_custom_rules() -> Vec<CompiledCustomRule> {
 }
 
 fn compile_custom_rules(p: &Path) -> Vec<CompiledCustomRule> {
-    let Ok(raw) = fs::read_to_string(p) else {
+    if !p.exists() {
         return Vec::new();
+    }
+    let raw = match fs::read_to_string(p) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("frisk warning: failed to read {}: {e}", p.display());
+            return Vec::new();
+        }
     };
-    let Ok(parsed) = toml::from_str::<CustomRulesFile>(&raw) else {
-        return Vec::new();
+    let parsed = match toml::from_str::<CustomRulesFile>(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("frisk warning: failed to parse {}: {e}", p.display());
+            return Vec::new();
+        }
     };
     let mut out = Vec::new();
     for spec in parsed.rules {
-        if let Ok(re) = Regex::new(&spec.pattern) {
-            out.push(CompiledCustomRule {
+        match Regex::new(&spec.pattern) {
+            Ok(re) => out.push(CompiledCustomRule {
                 code: spec.code,
                 is_red: spec.severity.eq_ignore_ascii_case("red"),
                 regex: re,
@@ -213,7 +224,14 @@ fn compile_custom_rules(p: &Path) -> Vec<CompiledCustomRule> {
                     spec.detail
                 },
                 path_substr: spec.path_glob.map(|s| s.to_lowercase()),
-            });
+            }),
+            Err(e) => {
+                eprintln!(
+                    "frisk warning: invalid regex in {} for rule `{}`: {e}",
+                    p.display(),
+                    spec.code
+                );
+            }
         }
     }
     out

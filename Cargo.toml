@@ -2,11 +2,23 @@
 name = "frisk"
 version = "0.2.0"
 edition = "2021"
-description = "Pat down every GitHub repo before your AI agent clones or pulls it — Rust PreToolUse hook, built-in MCP server, and pre-pull supply-chain quarantine"
+rust-version = "1.80"
+description = "Quarantine every Git repo before AI agents clone or pull it — Rust hook + MCP server"
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/roothere/frisk"
 keywords = ["git", "security", "supply-chain", "mcp", "ai-agents"]
 categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/frisk-v{ version }-{ target }.{ archive-format }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-gnu]
+pkg-fmt = "zip"
 
 [[bin]]
 name = "frisk"

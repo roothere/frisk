@@ -15,9 +15,12 @@ pub struct GithubRepoMeta {
     pub forks: u64,
     pub open_issues: u64,
     pub archived: bool,
+    pub disabled: bool,
     pub is_fork: bool,
     pub created_at: String,
+    pub pushed_at: Option<String>,
     pub age_days: f64,
+    pub pushed_age_hours: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +36,7 @@ pub struct CloneAuditReport {
     pub scanned_files: usize,
     pub partial_scan: bool,
     pub scanned_assets: usize,
+    pub github_meta_status: String,
     pub github_meta: Option<GithubRepoMeta>,
     pub risk: RiskLevel,
     pub findings: Vec<Finding>,
@@ -44,6 +48,7 @@ pub struct CloneAuditReport {
 pub struct CloneAuditOptions {
     pub check_github_meta: bool,
     pub run_external: bool,
+    pub cooldown_hours: u64,
 }
 
 impl Default for CloneAuditOptions {
@@ -51,6 +56,7 @@ impl Default for CloneAuditOptions {
         Self {
             check_github_meta: true,
             run_external: false,
+            cooldown_hours: 72,
         }
     }
 }
@@ -67,11 +73,19 @@ pub fn audit_url(url: &str, opts: &CloneAuditOptions) -> Result<CloneAuditReport
     let tmp = tempfile::tempdir()?;
     let quarantine_dir = tmp.path().join("quarantine");
 
-    let (clone_res, github_meta) =
+    let (clone_res, github_meta, github_meta_status) =
         clone_and_fetch_meta(&clone_url, &quarantine_dir, &remote, opts, Some("4m"));
     clone_res?;
 
-    audit_quarantined_repo(&quarantine_dir, url, &remote, opts, github_meta, start)
+    audit_quarantined_repo(
+        &quarantine_dir,
+        url,
+        &remote,
+        opts,
+        github_meta,
+        github_meta_status,
+        start,
+    )
 }
 
 /// Audits `url` in `--no-checkout` quarantine and ONLY materializes a working tree into
@@ -99,11 +113,19 @@ pub fn safe_clone(
     let quarantine_dir = tmp.path().join("quarantine");
 
     // Full shallow clone (no blob filter) so promoting quarantine -> dest needs ZERO network!
-    let (clone_res, github_meta) =
+    let (clone_res, github_meta, github_meta_status) =
         clone_and_fetch_meta(&clone_url, &quarantine_dir, &remote, opts, None);
     clone_res?;
 
-    let report = audit_quarantined_repo(&quarantine_dir, url, &remote, opts, github_meta, start)?;
+    let report = audit_quarantined_repo(
+        &quarantine_dir,
+        url,
+        &remote,
+        opts,
+        github_meta,
+        github_meta_status,
+        start,
+    )?;
 
     let allowed = match report.risk {
         RiskLevel::Green | RiskLevel::UpToDate => true,
@@ -127,7 +149,7 @@ fn clone_and_fetch_meta(
     remote: &RemoteInfo,
     opts: &CloneAuditOptions,
     blob_limit: Option<&str>,
-) -> (Result<()>, Option<GithubRepoMeta>) {
+) -> (Result<()>, Option<GithubRepoMeta>, String) {
     let want_meta = opts.check_github_meta
         && !remote.is_local
         && remote.host.as_deref() == Some("github.com")
@@ -141,7 +163,7 @@ fn clone_and_fetch_meta(
             remote.is_local,
             blob_limit,
         );
-        return (res, None);
+        return (res, None, "not_applicable".into());
     }
 
     let owner = remote.owner.as_deref().unwrap();
@@ -155,7 +177,12 @@ fn clone_and_fetch_meta(
             blob_limit,
         );
         let meta = meta_h.join().ok().flatten();
-        (clone_res, meta)
+        let status = if meta.is_some() {
+            "available"
+        } else {
+            "unavailable"
+        };
+        (clone_res, meta, status.into())
     })
 }
 
@@ -165,6 +192,7 @@ fn audit_quarantined_repo(
     remote: &RemoteInfo,
     opts: &CloneAuditOptions,
     github_meta: Option<GithubRepoMeta>,
+    github_meta_status: String,
     start: Instant,
 ) -> Result<CloneAuditReport> {
     let (head_commit, tree_res) = std::thread::scope(|s| {
@@ -181,8 +209,21 @@ fn audit_quarantined_repo(
     let custom_rules = config::load_custom_rules_cached();
     let mut findings = Vec::new();
 
-    // 1. GitHub reputation & star-farm checks
+    // 1. GitHub reputation, server-observed push cooldown & star-farm checks
     if let Some(ref meta) = github_meta {
+        if meta.disabled {
+            findings.push(Finding {
+                layer: "reputation".into(),
+                code: "DISABLED_GITHUB_REPO".into(),
+                severity: Severity::Red,
+                title: format!("Repository {} is marked disabled by GitHub", meta.full_name),
+                detail: "GitHub-disabled repositories are commonly taken down for abuse or malware"
+                    .into(),
+                file: None,
+                line: None,
+                snippet: None,
+            });
+        }
         if meta.age_days < 7.0 {
             findings.push(Finding {
                 layer: "reputation".into(),
@@ -197,6 +238,25 @@ fn audit_quarantined_repo(
                 line: None,
                 snippet: None,
             });
+        }
+        if opts.cooldown_hours > 0 {
+            if let Some(push_h) = meta.pushed_age_hours {
+                if push_h < opts.cooldown_hours as f64 && meta.age_days < 365.0 {
+                    findings.push(Finding {
+                        layer: "cooldown".into(),
+                        code: "RECENT_PUSH_COOLDOWN".into(),
+                        severity: Severity::Yellow,
+                        title: format!(
+                            "Server-observed push {:.1}h ago (< {}h cooldown window)",
+                            push_h, opts.cooldown_hours
+                        ),
+                        detail: "Uses GitHub server `pushed_at` (cannot be forged via GIT_AUTHOR_DATE)".into(),
+                        file: None,
+                        line: None,
+                        snippet: None,
+                    });
+                }
+            }
         }
         if meta.stars >= 200 && (meta.age_days < 7.0 || (meta.forks == 0 && meta.age_days < 30.0)) {
             findings.push(Finding {
@@ -466,6 +526,24 @@ fn audit_quarantined_repo(
         )
     });
 
+    if hit_cap {
+        let skipped = total_scannable_files.saturating_sub(scanned_files);
+        if skipped > 0 {
+            findings.push(Finding {
+                layer: "surface".into(),
+                code: "PARTIAL_SCAN_TRUNCATED".into(),
+                severity: Severity::Yellow,
+                title: format!(
+                    "Partial scan: {scanned_files}/{total_scannable_files} scannable text files inspected ({skipped} skipped)"
+                ),
+                detail: "High-priority hooks/configs/AI files were prioritized first, but remaining files exceeded the 250-file / 4 MiB cap — verify large repositories carefully".into(),
+                file: None,
+                line: None,
+                snippet: None,
+            });
+        }
+    }
+
     findings.extend(payload_findings);
     findings.extend(symlink_findings);
     findings.extend(asset_findings);
@@ -488,6 +566,7 @@ fn audit_quarantined_repo(
         scanned_files,
         partial_scan: hit_cap,
         scanned_assets,
+        github_meta_status,
         github_meta,
         risk,
         findings,
@@ -515,12 +594,23 @@ fn fetch_github_meta(owner: &str, repo: &str) -> Option<GithubRepoMeta> {
     let resp = req.call().ok()?;
     let val: serde_json::Value = resp.into_json().ok()?;
     let created_at = val.get("created_at")?.as_str()?.to_string();
+    let now_ts = Utc::now().timestamp();
     let age_days = DateTime::parse_from_rfc3339(&created_at)
         .map(|dt| {
-            let secs = (Utc::now().timestamp() - dt.timestamp()).max(0);
+            let secs = (now_ts - dt.timestamp()).max(0);
             ((secs as f64 / 86400.0) * 10.0).round() / 10.0
         })
         .unwrap_or(999.0);
+    let pushed_at = val
+        .get("pushed_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let pushed_age_hours = pushed_at.as_deref().and_then(|ts| {
+        DateTime::parse_from_rfc3339(ts).ok().map(|dt| {
+            let secs = (now_ts - dt.timestamp()).max(0);
+            ((secs as f64 / 3600.0) * 10.0).round() / 10.0
+        })
+    });
 
     Some(GithubRepoMeta {
         full_name: val
@@ -541,9 +631,15 @@ fn fetch_github_meta(owner: &str, repo: &str) -> Option<GithubRepoMeta> {
             .get("archived")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        disabled: val
+            .get("disabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         is_fork: val.get("fork").and_then(|v| v.as_bool()).unwrap_or(false),
         created_at,
+        pushed_at,
         age_days,
+        pushed_age_hours,
     })
 }
 

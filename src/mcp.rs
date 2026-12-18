@@ -1,18 +1,26 @@
-use crate::clone_audit::{self, CloneAuditOptions};
+use crate::clone_audit::{self, CloneAuditOptions, CloneAuditReport};
 use crate::config::Config;
 use crate::git;
 use crate::ledger::{self, LedgerAction, LedgerEntry};
-use crate::scanner::{self, RiskLevel, ScanOptions};
+use crate::scanner::{self, Finding, RepoReport, RiskLevel, ScanOptions};
 use anyhow::Result;
 use chrono::Utc;
 use rayon::prelude::*;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
 /// Runs the zero-dependency built-in stdio MCP server (`frisk mcp`), speaking JSON-RPC 2.0
-/// (newline-delimited) so any AI coding agent (Claude Code, Codex, Antigravity, Cursor, OpenCode)
-/// can quarantine-audit repos before cloning and safely update local OSS fleets.
+/// (newline-delimited) so any MCP-compatible AI coding agent can quarantine-audit repos
+/// before cloning and safely update local OSS fleets with compact context-safe payloads.
 pub fn run_stdio_server(cfg: &Config) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -24,19 +32,45 @@ pub fn run_stdio_server(cfg: &Config) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("parse error: {e}")
+                    }
+                });
+                writeln!(out, "{err}")?;
+                out.flush()?;
+                continue;
+            }
         };
 
         // Notifications have no `id` and require no response
         let Some(id) = req.get("id").cloned() else {
             continue;
         };
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let resp = handle_rpc(id, method, params, cfg);
-        writeln!(out, "{}", resp)?;
+        let is_valid_jsonrpc = req.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0");
+        let method_opt = req.get("method").and_then(|m| m.as_str());
+        let resp = if !is_valid_jsonrpc || method_opt.map(|m| m.is_empty()).unwrap_or(true) {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": "invalid request: expected jsonrpc=\"2.0\" and non-empty method"
+                }
+            })
+        } else {
+            let method = method_opt.unwrap();
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            handle_rpc(id, method, params, cfg)
+        };
+        writeln!(out, "{resp}")?;
         out.flush()?;
     }
     Ok(())
@@ -44,20 +78,26 @@ pub fn run_stdio_server(cfg: &Config) -> Result<()> {
 
 pub fn handle_rpc(id: Value, method: &str, params: Value, cfg: &Config) -> Value {
     match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "frisk",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(|v| v.as_str());
+            let negotiated = requested
+                .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "frisk",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
-            }
-        }),
+            })
+        }
         "ping" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -71,7 +111,16 @@ pub fn handle_rpc(id: Value, method: &str, params: Value, cfg: &Config) -> Value
             }
         }),
         "tools/call" => {
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "invalid params: missing tool `name`"
+                    }
+                });
+            };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             match dispatch_tool(name, &args, cfg) {
                 Ok((payload, is_error)) => json!({
@@ -81,13 +130,21 @@ pub fn handle_rpc(id: Value, method: &str, params: Value, cfg: &Config) -> Value
                         "content": [
                             {
                                 "type": "text",
-                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                                "text": serde_json::to_string(&payload).unwrap_or_default()
                             }
                         ],
                         "isError": is_error
                     }
                 }),
-                Err(e) => json!({
+                Err(DispatchErr::InvalidParams(msg)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": msg
+                    }
+                }),
+                Err(DispatchErr::Execution(e)) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
@@ -113,62 +170,114 @@ pub fn handle_rpc(id: Value, method: &str, params: Value, cfg: &Config) -> Value
     }
 }
 
+enum DispatchErr {
+    InvalidParams(String),
+    Execution(anyhow::Error),
+}
+
+impl From<anyhow::Error> for DispatchErr {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Execution(e)
+    }
+}
+
+impl From<serde_json::Error> for DispatchErr {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Execution(e.into())
+    }
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
             "name": "frisk_audit_repo",
-            "description": "Quarantine-audit a remote Git/GitHub repository BEFORE cloning (--no-checkout, zero files written to disk). Detects malicious hooks (.vscode/tasks.json, .claude/settings.json), npm postinstall, Unicode Tag prompt-injection in SKILL.md, Trojan Source BiDi, off-screen whitespace droppers, fake .woff2/.png assets, and star-farm lures.",
+            "title": "Audit Remote Git Repository in Quarantine",
+            "description": "Quarantine-audit a remote Git/GitHub repository BEFORE cloning (--no-checkout, no working-tree files written to disk). Returns compact grouped findings by default (pass full=true for every raw finding).",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "Git URL or GitHub owner/repo shorthand" },
-                    "check_github_meta": { "type": "boolean", "description": "Query GitHub API for repo age/star-farm check (default true)" }
+                    "check_github_meta": { "type": "boolean", "description": "Query GitHub API for repo age/push cooldown/star-farm check (default true)" },
+                    "full": { "type": "boolean", "description": "Return full raw findings array instead of compact grouped summary (default false)" }
                 },
                 "required": ["url"]
             }
         },
         {
             "name": "frisk_clone",
+            "title": "Safely Clone Git Repository After Quarantine Audit",
             "description": "Safely clone a remote Git repository into dest ONLY after quarantine audit passes. Refuses RED repositories; blocks YELLOW unless allow_yellow=true.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "Git URL or GitHub owner/repo shorthand" },
                     "dest": { "type": "string", "description": "Target local directory path (must not already exist)" },
                     "allow_yellow": { "type": "boolean", "description": "Allow checkout on YELLOW findings (default false)" },
-                    "check_github_meta": { "type": "boolean", "description": "Check GitHub repo age/star-farm (default true)" }
+                    "check_github_meta": { "type": "boolean", "description": "Check GitHub repo age/push cooldown/star-farm (default true)" },
+                    "full": { "type": "boolean", "description": "Include full raw findings array (default false)" }
                 },
                 "required": ["url", "dest"]
             }
         },
         {
             "name": "frisk_check_fleet",
-            "description": "Parallel hardened fetch + 4-layer pre-pull supply-chain scan across all tracked third-party OSS repos on this machine (auto-skips user's own private/local repos).",
+            "title": "Scan Tracked Local OSS Repositories",
+            "description": "Parallel hardened fetch + 4-layer pre-pull supply-chain scan across tracked third-party OSS repos (auto-skips own repos). Returns compact summary by default; pass repos=[...] to filter or full=true for verbose output.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "roots": { "type": "array", "items": { "type": "string" }, "description": "Optional override workspace directories" },
+                    "repos": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of repo names/substrings to scan" },
                     "no_fetch": { "type": "boolean", "description": "Offline scan without git fetch (default false)" },
-                    "cooldown_hours": { "type": "integer", "description": "Cooldown window in hours (default from config, 72)" }
+                    "cooldown_hours": { "type": "integer", "description": "Cooldown window in hours (default from config, 72)" },
+                    "full": { "type": "boolean", "description": "Return full verbose reports including all changed_files/commits (default false)" }
                 }
             }
         },
         {
             "name": "frisk_inspect",
-            "description": "Inspect detailed sanitized security findings, incoming commits, and optional bounded diff for one tracked local repository.",
+            "title": "Inspect Single Tracked Repository",
+            "description": "Inspect sanitized security findings, incoming commits, and optional bounded diff for one tracked local repository.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": { "type": "string", "description": "Repository folder name or substring" },
                     "no_fetch": { "type": "boolean", "description": "Skip git fetch (default true)" },
-                    "include_diff": { "type": "boolean", "description": "Include bounded raw diff for flagged files (default false)" }
+                    "include_diff": { "type": "boolean", "description": "Include bounded sanitized diff for flagged files (default false)" },
+                    "full": { "type": "boolean", "description": "Return full raw report instead of compact summary (default false)" }
                 },
                 "required": ["repo"]
             }
         },
         {
             "name": "frisk_pull_green",
+            "title": "Fast-Forward Update Verified GREEN Repositories",
             "description": "Safely fast-forward update GREEN repositories with Git hooks disabled and record rollback SHA in the local ledger. Never auto-runs npm/pip install.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -180,7 +289,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "frisk_undo",
+            "title": "Roll Back Previous Pull via SHA Ledger",
             "description": "Roll back the most recent frisk pull (or a specific repository) using the local SHA ledger.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -191,37 +306,118 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> Result<(Value, bool)> {
+fn group_findings_compact(findings: &[Finding]) -> Vec<Value> {
+    let mut groups: BTreeMap<(u8, &str), Vec<&Finding>> = BTreeMap::new();
+    for f in findings {
+        let sev_rank = match f.severity {
+            scanner::Severity::Red => 0,
+            scanner::Severity::Yellow => 1,
+            scanner::Severity::Info => 2,
+        };
+        groups.entry((sev_rank, f.code.as_str())).or_default().push(f);
+    }
+    groups
+        .into_values()
+        .map(|items| {
+            let first = items[0];
+            let sample_files: Vec<String> = items
+                .iter()
+                .filter_map(|f| f.file.as_ref())
+                .take(5)
+                .map(|s| scanner::sanitize_for_agent(s, 80))
+                .collect();
+            json!({
+                "code": first.code,
+                "severity": first.severity,
+                "layer": first.layer,
+                "count": items.len(),
+                "title": scanner::sanitize_for_agent(&first.title, 120),
+                "sample_files": sample_files,
+                "sample_snippet": first.snippet.as_deref().map(|s| scanner::sanitize_for_agent(s, 120)),
+            })
+        })
+        .collect()
+}
+
+fn compact_clone_report(r: &CloneAuditReport) -> Value {
+    json!({
+        "url": r.url,
+        "owner": r.owner,
+        "repo": r.repo,
+        "head_sha": r.head_sha,
+        "risk": r.risk,
+        "total_files": r.total_files,
+        "scanned_files": r.scanned_files,
+        "total_scannable_files": r.total_scannable_files,
+        "partial_scan": r.partial_scan,
+        "scanned_assets": r.scanned_assets,
+        "github_meta_status": r.github_meta_status,
+        "github_meta": r.github_meta,
+        "findings_count": r.findings.len(),
+        "findings_grouped": group_findings_compact(&r.findings),
+        "deps_present": r.deps_present,
+        "duration_ms": r.duration_ms,
+    })
+}
+
+fn compact_repo_report(r: &RepoReport) -> Value {
+    json!({
+        "name": r.name,
+        "path": r.path,
+        "branch": r.branch,
+        "risk": r.risk,
+        "ancestry": r.ancestry,
+        "dirty": r.dirty,
+        "head_sha": r.head_sha,
+        "upstream_sha": r.upstream_sha,
+        "behind": r.behind,
+        "commits_count": r.commits.len(),
+        "changed_files_count": r.changed_files.len(),
+        "deps_changed": r.deps_changed,
+        "findings_count": r.findings.len(),
+        "findings_grouped": group_findings_compact(&r.findings),
+        "error": r.error,
+    })
+}
+
+fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<(Value, bool), DispatchErr> {
     match name {
         "frisk_audit_repo" => {
             let url = args
                 .get("url")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing required `url`"))?;
+                .ok_or_else(|| DispatchErr::InvalidParams("missing required `url`".into()))?;
             let check_meta = args
                 .get("check_github_meta")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(cfg.check_github_meta);
+            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
             let report = clone_audit::audit_url(
                 url,
                 &CloneAuditOptions {
                     check_github_meta: check_meta,
                     run_external: cfg.external_scanners,
+                    cooldown_hours: cfg.cooldown_hours,
                 },
             )?;
-            let is_red = report.risk == RiskLevel::Red;
-            Ok((serde_json::to_value(&report)?, is_red))
+            let out = if full {
+                serde_json::to_value(&report)?
+            } else {
+                compact_clone_report(&report)
+            };
+            // Audit succeeded; RED is a data verdict inside `risk`, NOT a tool execution error.
+            Ok((out, false))
         }
 
         "frisk_clone" => {
             let url = args
                 .get("url")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing required `url`"))?;
+                .ok_or_else(|| DispatchErr::InvalidParams("missing required `url`".into()))?;
             let dest = args
                 .get("dest")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing required `dest`"))?;
+                .ok_or_else(|| DispatchErr::InvalidParams("missing required `dest`".into()))?;
             let allow_yellow = args
                 .get("allow_yellow")
                 .and_then(|v| v.as_bool())
@@ -230,21 +426,28 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> Result<(Value, bool)
                 .get("check_github_meta")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(cfg.check_github_meta);
+            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
             let (report, cloned) = clone_audit::safe_clone(
                 url,
                 Path::new(dest),
                 &CloneAuditOptions {
                     check_github_meta: check_meta,
                     run_external: cfg.external_scanners,
+                    cooldown_hours: cfg.cooldown_hours,
                 },
                 allow_yellow,
                 false, // MCP never bypasses RED automatically
             )?;
+            let rep_val = if full {
+                serde_json::to_value(&report)?
+            } else {
+                compact_clone_report(&report)
+            };
             Ok((
                 json!({
                     "cloned": cloned,
                     "dest": dest,
-                    "report": report
+                    "report": rep_val
                 }),
                 !cloned,
             ))
@@ -267,7 +470,15 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> Result<(Value, bool)
                         vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))]
                     }
                 });
-
+            let repo_filter: Vec<String> = args
+                .get("repos")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
+                        .collect()
+                })
+                .unwrap_or_default();
             let no_fetch = args
                 .get("no_fetch")
                 .and_then(|v| v.as_bool())
@@ -276,10 +487,17 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> Result<(Value, bool)
                 .get("cooldown_hours")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(cfg.cooldown_hours);
+            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
 
             let tracked: Vec<_> = git::discover_repos(&roots, cfg, false)
                 .into_iter()
                 .filter(|r| r.disposition == git::RepoDisposition::Tracked)
+                .filter(|r| {
+                    repo_filter.is_empty()
+                        || repo_filter
+                            .iter()
+                            .any(|f| r.name.to_lowercase().contains(f))
+                })
                 .collect();
 
             let opts = ScanOptions {
@@ -291,14 +509,35 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> Result<(Value, bool)
                 .par_iter()
                 .map(|r| scanner::scan_repo(r, &opts))
                 .collect();
-            Ok((serde_json::to_value(&reports)?, false))
+
+            if full {
+                return Ok((serde_json::to_value(&reports)?, false));
+            }
+            let red = reports.iter().filter(|r| r.risk == RiskLevel::Red).count();
+            let yellow = reports.iter().filter(|r| r.risk == RiskLevel::Yellow).count();
+            let green = reports.iter().filter(|r| r.risk == RiskLevel::Green).count();
+            let up_to_date = reports.iter().filter(|r| r.risk == RiskLevel::UpToDate).count();
+            let compact: Vec<Value> = reports.iter().map(compact_repo_report).collect();
+            Ok((
+                json!({
+                    "summary": {
+                        "total": reports.len(),
+                        "red": red,
+                        "yellow": yellow,
+                        "green": green,
+                        "up_to_date": up_to_date
+                    },
+                    "repos": compact
+                }),
+                false,
+            ))
         }
 
         "frisk_inspect" => {
             let query = args
                 .get("repo")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing required `repo`"))?
+                .ok_or_else(|| DispatchErr::InvalidParams("missing required `repo`".into()))?
                 .to_lowercase();
             let no_fetch = args
                 .get("no_fetch")
@@ -308,6 +547,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> Result<(Value, bool)
                 .get("include_diff")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
 
             let roots = if !cfg.roots.is_empty() {
                 cfg.roots.clone()
@@ -350,9 +590,14 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> Result<(Value, bool)
                 None
             };
 
+            let rep_val = if full {
+                serde_json::to_value(&report)?
+            } else {
+                compact_repo_report(&report)
+            };
             Ok((
                 json!({
-                    "report": report,
+                    "report": rep_val,
                     "sanitized_diff": diff_excerpt
                 }),
                 false,
@@ -488,6 +733,6 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> Result<(Value, bool)
             ))
         }
 
-        _ => Err(anyhow::anyhow!("unknown tool: {name}")),
+        _ => Err(DispatchErr::Execution(anyhow::anyhow!("unknown tool: {name}"))),
     }
 }

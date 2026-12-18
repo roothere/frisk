@@ -71,12 +71,15 @@ fn is_lockfile_path(path: &str) -> bool {
         "package-lock.json"
             | "pnpm-lock.yaml"
             | "yarn.lock"
+            | "bun.lock"
             | "cargo.lock"
             | "go.sum"
             | "go.mod"
             | "requirements.txt"
             | "poetry.lock"
             | "uv.lock"
+            | "composer.lock"
+            | "gemfile.lock"
     )
 }
 
@@ -374,7 +377,84 @@ fn detect_untrusted_lockfile_urls(
                             "Alternative Cargo registries can serve trojanized crates under familiar names".into(),
                             s.to_string(),
                         ));
+                    } else if low.starts_with("git+") {
+                        hits.push((
+                            "LOCKFILE_UNTRUSTED_URL".into(),
+                            Severity::Yellow,
+                            "Cargo.lock pulls crate directly from Git URL".into(),
+                            "Git-sourced crates bypass crates.io publication audits and can run arbitrary build.rs".into(),
+                            s.to_string(),
+                        ));
                     }
+                }
+            }
+        }
+        "uv.lock" | "poetry.lock" => {
+            let text = String::from_utf8_lossy(bytes);
+            for raw_line in text.lines() {
+                let t = raw_line.trim();
+                let low = t.to_ascii_lowercase();
+                if (low.starts_with("registry = ") || low.starts_with("url = "))
+                    && (low.contains("http://") || low.contains("https://"))
+                    && !low.contains("pypi.org")
+                    && !low.contains("files.pythonhosted.org")
+                {
+                    hits.push((
+                        "LOCKFILE_UNTRUSTED_URL".into(),
+                        Severity::Red,
+                        format!("{name} fetches package from non-PyPI URL/registry"),
+                        "Untrusted Python registries or direct tarball URLs bypass PyPI checks"
+                            .into(),
+                        t.to_string(),
+                    ));
+                } else if low.starts_with("git = ") || low.contains("git+http") {
+                    hits.push((
+                        "LOCKFILE_UNTRUSTED_URL".into(),
+                        Severity::Yellow,
+                        format!("{name} pulls Python dependency directly from Git"),
+                        "Direct Git dependencies run build backends/setup.py from arbitrary repos"
+                            .into(),
+                        t.to_string(),
+                    ));
+                }
+            }
+        }
+        "go.mod" => {
+            let text = String::from_utf8_lossy(bytes);
+            for raw_line in text.lines() {
+                let t = raw_line.split("//").next().unwrap_or("").trim();
+                if t.starts_with("replace ") && t.contains("=>") {
+                    let rhs = t.split("=>").nth(1).unwrap_or("").trim();
+                    if !rhs.starts_with("./") && !rhs.starts_with("../") && !rhs.starts_with('/') {
+                        hits.push((
+                            "LOCKFILE_UNTRUSTED_URL".into(),
+                            Severity::Yellow,
+                            "go.mod contains external `replace` directive".into(),
+                            "Go module replace directives can redirect trusted imports to a fork"
+                                .into(),
+                            t.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        "bun.lock" | "composer.lock" | "gemfile.lock" => {
+            let text = String::from_utf8_lossy(bytes);
+            for raw_line in text.lines() {
+                let t = raw_line.trim();
+                let low = t.to_ascii_lowercase();
+                if low.contains("git+http://")
+                    || low.contains("git+https://")
+                    || low.contains("http://")
+                {
+                    hits.push((
+                        "LOCKFILE_UNTRUSTED_URL".into(),
+                        Severity::Yellow,
+                        format!("{name} references plain HTTP or direct git+ URL"),
+                        "Insecure or direct-git lockfile entries bypass registry verification"
+                            .into(),
+                        t.to_string(),
+                    ));
                 }
             }
         }

@@ -118,23 +118,81 @@ fn hardened_git_cmd(repo: Option<&Path>, allow_local_protocol: bool) -> Command 
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GCM_INTERACTIVE", "never");
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd
 }
 
+fn run_cmd_with_timeout(mut cmd: Command, timeout: std::time::Duration, label: &str) -> Result<Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {label}"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_t.join();
+                let _ = err_t.join();
+                return Err(anyhow!(
+                    "{label} timed out after {}s",
+                    timeout.as_secs()
+                ));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(15)),
+        }
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Runs a hardened git command inside `repo` with fsmonitor disabled, hooks neutralized,
-/// non-interactive prompts disabled, and `protocol.file.allow=never` for non-local remotes.
+/// non-interactive prompts disabled, lazy-fetch blocked, and bounded timeout.
 pub fn run_git(repo: &Path, args: &[&str], allow_local_protocol: bool) -> Result<Output> {
     let mut cmd = hardened_git_cmd(Some(repo), allow_local_protocol);
     cmd.args(args);
-    cmd.output()
-        .with_context(|| format!("failed to execute git {:?} in {}", args, repo.display()))
+    run_cmd_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(45),
+        &format!("git {:?} in {}", args, repo.display()),
+    )
 }
 
 pub fn run_git_global(args: &[&str], allow_local_protocol: bool) -> Result<Output> {
     let mut cmd = hardened_git_cmd(None, allow_local_protocol);
     cmd.args(args);
-    cmd.output()
-        .with_context(|| format!("failed to execute git {:?}", args))
+    run_cmd_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(90),
+        &format!("git {:?}", args),
+    )
 }
 
 pub fn run_git_stdout(repo: &Path, args: &[&str], allow_local_protocol: bool) -> Result<String> {
@@ -1124,7 +1182,12 @@ pub fn parse_raw_commits(raw: &str) -> Vec<CommitInfo> {
                 if let Some((name, email, ts)) = parse_raw_author_line(rest) {
                     c.author_name = name;
                     c.author_email = email;
-                    c.timestamp = ts;
+                    c.timestamp = c.timestamp.max(ts);
+                }
+            } else if let Some(rest) = line.strip_prefix("committer ") {
+                if let Some((_name, _email, ts)) = parse_raw_author_line(rest) {
+                    // Use max(author_ts, committer_ts) so backdating GIT_AUTHOR_DATE cannot bypass cooldown
+                    c.timestamp = c.timestamp.max(ts);
                 }
             } else if line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 ") {
                 c.sig_status = "S".to_string();

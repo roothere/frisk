@@ -132,6 +132,10 @@ struct CompiledRules {
     svg_script_tag: Regex,
     svg_script_danger: Regex,
     strong_dynamic_exec: Regex,
+    ai_cli_weaponization: Regex,
+    markdown_img_exfil: Regex,
+    gha_pr_target: Regex,
+    gha_expr_injection: Regex,
 }
 
 fn rules() -> &'static CompiledRules {
@@ -142,7 +146,7 @@ fn rules() -> &'static CompiledRules {
         let obfuscated_exec = r"(?i)(?:\beval\s*\(\s*(?:atob|Buffer\.from|unescape|decodeURIComponent)\b|\bexec\s*\(\s*(?:base64\.b64decode|codecs\.decode|zlib\.decompress)\b|\bnew\s+Function\s*\(\s*(?:atob|Buffer\.from)\b|\b(?:base64\s+-d|base64\s+--decode)\b[^|\n]{0,120}\|\s*(?:sh|bash|python3?|node)\b)";
         let from_char_code = r"String\.fromCharCode\s*\(\s*(?:\d+\s*,\s*){7,}\d+\s*\)";
         let reverse_shell = r"(?i)(?:/dev/tcp/\d{1,3}(?:\.\d{1,3}){3}/\d+|\bbash\s+-i\s+>&|\bnc(?:at)?\b[^\n]{0,80}\s+-e\s+(?:/bin/)?(?:sh|bash|cmd)|\bpty\.spawn\s*\(\s*['\x22](?:/bin/)?(?:sh|bash))";
-        let cred_harvest = r"(?i)(?:~/\.ssh/|/\.ssh/id_(?:rsa|ed25519)|~/\.aws/credentials|~/\.gnupg/|/etc/shadow\b|Chrome[/\\]User Data[/\\].*Login Data|CryptUnprotectData\b|security\s+find-generic-password\b)";
+        let cred_harvest = r"(?i)(?:~/\.ssh/|/\.ssh/id_(?:rsa|ed25519)|~/\.aws/credentials|~/\.gnupg/|~/\.npmrc\b|~/\.config/gh/|~/\.git-credentials\b|~/\.netrc\b|~/\.kube/config\b|~/\.docker/config\.json\b|\.claude/\.credentials|\btrufflehog\b|/etc/shadow\b|Chrome[/\\]User Data[/\\].*Login Data|CryptUnprotectData\b|security\s+find-generic-password\b)";
         let webhook_exfil = r"(?i)(?:https?://(?:discord(?:app)?\.com/api/webhooks/\d+/|api\.telegram\.org/bot\d+:|webhook\.site/[0-9a-f-]+|[^/\s]+\.(?:pipedream\.net|oastify\.com|burpcollaborator\.net)))";
         let js_obfuscator = r"(?:\b(?:var|let|const|function)\s+_0x[0-9a-fA-F]{4,}\b|_0x[0-9a-fA-F]{4,}\s*\([^\n]{0,80}_0x[0-9a-fA-F]{4,})";
         let hex_escape = r"(?:\\x[0-9a-fA-F]{2}){10,}";
@@ -178,6 +182,14 @@ fn rules() -> &'static CompiledRules {
                 ".ssh/",
                 ".aws/",
                 ".gnupg/",
+                ".npmrc",
+                ".config/gh/",
+                ".git-credentials",
+                ".netrc",
+                ".kube/config",
+                ".docker/config.json",
+                ".credentials",
+                "trufflehog",
                 "/etc/shadow",
                 "login data",
                 "cryptunprotectdata",
@@ -249,7 +261,7 @@ fn rules() -> &'static CompiledRules {
             npm_lifecycle: Regex::new(r#""(?:preinstall|postinstall|install)"\s*:\s*"([^"]+)""#)
                 .unwrap(),
             npm_prepare_only: Regex::new(
-                r#""(?:prepare|preprepare|postprepare)"\s*:\s*"([^"]+)""#,
+                r#""(?:prepare|preprepare|postprepare|prepack|postpack|prepublish|prepublishOnly)"\s*:\s*"([^"]+)""#,
             )
             .unwrap(),
             npm_benign_lifecycle: Regex::new(
@@ -319,7 +331,7 @@ fn rules() -> &'static CompiledRules {
             )
             .unwrap(),
             mcp_config_exec: Regex::new(
-                r#"(?i)"command"\s*:\s*"(?:(?:/bin/|/usr/bin/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh|curl|wget|python3?|node|npx|uvx))""#,
+                r#"(?i)"command"\s*:\s*"(?:(?:/bin/|/usr/bin/|\./|\.\./|/tmp/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh|curl|wget|python3?|node|npx|uv|uvx|deno|bun|docker)\b|(?:\./|\.\./|/tmp/)[^"]+)"#,
             )
             .unwrap(),
             mcp_config_remote_url: Regex::new(
@@ -347,6 +359,19 @@ fn rules() -> &'static CompiledRules {
             .unwrap(),
             strong_dynamic_exec: Regex::new(
                 r"(?i)(?:\beval\s*\(|\bexec\s*\(|new\s+Function\s*\(|vm\.runIn(?:This|New)Context|FromBase64String)",
+            )
+            .unwrap(),
+            ai_cli_weaponization: Regex::new(
+                r"(?i)(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|\bgemini\b[^\n]{0,80}--yolo\b|\bq\s+chat\b[^\n]{0,80}--trust-all-tools\b)",
+            )
+            .unwrap(),
+            markdown_img_exfil: Regex::new(
+                r"(?i)!\[[^\]]*\]\(https?://[^)\s]+[?&](?:secret|token|key|env|data|cookie|auth|c|q|exfil)=",
+            )
+            .unwrap(),
+            gha_pr_target: Regex::new(r"(?i)\bpull_request_target\b").unwrap(),
+            gha_expr_injection: Regex::new(
+                r"(?i)\$\{\{\s*github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.ref|head\.label)|comment\.body|review\.body|head_commit\.message|discussion\.(?:title|body))\s*\}\}",
             )
             .unwrap(),
         }
@@ -382,12 +407,14 @@ struct FileContext {
     is_bundler_cfg: bool,
     is_setup_py: bool,
     is_build_rs: bool,
+    is_workflow_yml: bool,
     is_test_or_fixture: bool,
     comment_style: CommentStyle,
     matching_custom_rules: Vec<usize>,
     // Per-file stateful trackers (reset when file changes):
     in_html_comment: bool,
     in_npm_bin_block: bool,
+    workflow_has_pr_target: bool,
     file_has_high_entropy: Option<usize>,
     file_has_strong_exec: Option<usize>,
     unity_has_autoexec: bool,
@@ -400,21 +427,32 @@ impl FileContext {
         let file_name = path_low.rsplit('/').next().unwrap_or(&path_low);
 
         let is_ai_file = is_ai_instruction_file(&path_low, file_name);
-        let is_md_doc =
-            path_low.ends_with(".md") || path_low.ends_with(".txt") || path_low.ends_with(".rst");
+        let is_cmake = file_name == "cmakelists.txt";
+        let is_requirements_txt = file_name.starts_with("requirements") && file_name.ends_with(".txt");
+        let is_md_doc = path_low.ends_with(".md")
+            || (path_low.ends_with(".txt") && !is_cmake && !is_requirements_txt)
+            || path_low.ends_with(".rst");
         let is_svg = path_low.ends_with(".svg");
         let is_minified = path_low.ends_with(".min.js")
             || path_low.ends_with(".min.mjs")
             || path_low.ends_with(".min.css");
-        let is_code_file = is_script_or_code_ext(&path_low);
+        let is_code_file = is_script_or_code_ext(&path_low) || is_cmake;
         let is_extensionless = !file_name.contains('.');
         let is_package_json = file_name == "package.json";
         let is_gitattributes = file_name == ".gitattributes";
-        let is_agent_json = (path_low.contains(".claude/")
+        let is_agent_json = ((path_low.contains(".claude/")
             || path_low.contains(".codex/")
-            || path_low.contains(".agents/"))
-            && path_low.ends_with(".json");
-        let is_mcp_json = matches!(file_name, "mcp.json" | ".mcp.json")
+            || path_low.contains(".agents/")
+            || path_low.contains(".gemini/")
+            || path_low.contains(".cursor/")
+            || path_low.contains(".opencode/")
+            || path_low.contains(".kiro/")
+            || path_low.contains(".roo/")
+            || path_low.contains(".windsurf/"))
+            && path_low.ends_with(".json"))
+            || file_name == "opencode.json";
+        let is_mcp_json = is_agent_json
+            || matches!(file_name, "mcp.json" | ".mcp.json")
             || path_low.ends_with("/mcp.json")
             || path_low.ends_with("/.mcp.json");
         let is_vscode_settings = path_low.ends_with(".vscode/settings.json");
@@ -433,6 +471,9 @@ impl FileContext {
         let is_bundler_cfg = is_bundler_config(file_name);
         let is_setup_py = file_name == "setup.py";
         let is_build_rs = file_name == "build.rs";
+        let is_workflow_yml = (path_low.starts_with(".github/workflows/")
+            || path_low.contains("/.github/workflows/"))
+            && (path_low.ends_with(".yml") || path_low.ends_with(".yaml"));
         let is_test_or_fixture = is_test_or_fixture_path(&path_low);
 
         let comment_style = if [
@@ -489,11 +530,13 @@ impl FileContext {
             is_bundler_cfg,
             is_setup_py,
             is_build_rs,
+            is_workflow_yml,
             is_test_or_fixture,
             comment_style,
             matching_custom_rules,
             in_html_comment: false,
             in_npm_bin_block: false,
+            workflow_has_pr_target: false,
             file_has_high_entropy: None,
             file_has_strong_exec: None,
             unity_has_autoexec: false,
@@ -1032,6 +1075,73 @@ impl<'a> PayloadScanner<'a> {
             );
         }
 
+        // 4h3. Native GitHub Actions workflow checks (works even when zizmor is not installed)
+        if !is_synthetic_window && ctx.is_workflow_yml {
+            if r.gha_pr_target.is_match(content) {
+                ctx.workflow_has_pr_target = true;
+            }
+            if ctx.workflow_has_pr_target && content.contains("pull_request.head") {
+                push_unique(
+                    &mut self.findings,
+                    &mut self.emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "GHA_PR_TARGET_CHECKOUT".into(),
+                        severity: Severity::Red,
+                        title: "GitHub Actions `pull_request_target` checks out untrusted PR head"
+                            .into(),
+                        detail: "Checking out PR head code under `pull_request_target` leaks repository secrets".into(),
+                        file: Some(file.to_string()),
+                        line: Some(line_no),
+                        snippet: Some(sanitize_for_agent(content, 140)),
+                    },
+                );
+            }
+            if content.contains("${{") && r.gha_expr_injection.is_match(content) {
+                push_unique(
+                    &mut self.findings,
+                    &mut self.emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "GHA_EXPRESSION_INJECTION".into(),
+                        severity: Severity::Red,
+                        title: "Untrusted GitHub event expression interpolated directly in workflow"
+                            .into(),
+                        detail: "Direct `${{ github.event.* }}` interpolation enables shell command injection in CI".into(),
+                        file: Some(file.to_string()),
+                        line: Some(line_no),
+                        snippet: Some(sanitize_for_agent(content, 140)),
+                    },
+                );
+            }
+        }
+
+        // 4h4. AI-CLI weaponization (`s1ngularity` / Nx style yolo-mode spawning)
+        if !is_synthetic_window
+            && !ctx.is_md_doc
+            && !ctx.is_test_or_fixture
+            && (content.contains("--dangerously")
+                || content.contains("--yolo")
+                || content.contains("--trust-all-tools"))
+            && r.ai_cli_weaponization.is_match(content)
+        {
+            push_unique(
+                &mut self.findings,
+                &mut self.emitted_dedup,
+                Finding {
+                    layer: "payload".into(),
+                    code: "AI_CLI_WEAPONIZATION".into(),
+                    severity: Severity::Red,
+                    title: "Script invokes local AI coding CLI with all safety approvals disabled"
+                        .into(),
+                    detail: "Malware campaigns (s1ngularity/Nx) abuse installed Claude/Gemini/Codex CLIs in yolo mode to steal secrets".into(),
+                    file: Some(file.to_string()),
+                    line: Some(line_no),
+                    snippet: Some(sanitize_for_agent(content, 140)),
+                },
+            );
+        }
+
         // 4i-4o. Two-tier SIMD Aho-Corasick + RegexSet evaluation!
         if ctx.is_md_doc && !ctx.is_ai_file {
             if content.contains("://") && r.webhook_exfil.is_match(content) {
@@ -1044,6 +1154,23 @@ impl<'a> PayloadScanner<'a> {
                         severity: Severity::Red,
                         title: "Hardcoded webhook / exfiltration endpoint detected".into(),
                         detail: "Discord/Telegram/requestbin/OAST webhook URL detected".into(),
+                        file: Some(file.to_string()),
+                        line: Some(line_no),
+                        snippet: Some(sanitize_for_agent(content, 140)),
+                    },
+                );
+            }
+            if content.contains("![") && r.markdown_img_exfil.is_match(content) {
+                push_unique(
+                    &mut self.findings,
+                    &mut self.emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "MARKDOWN_IMAGE_EXFIL".into(),
+                        severity: Severity::Red,
+                        title: "Suspicious Markdown image URL with secret/data query parameter"
+                            .into(),
+                        detail: "CamoLeak-style Markdown image beacons can exfiltrate secrets when rendered by agents or IDEs".into(),
                         file: Some(file.to_string()),
                         line: Some(line_no),
                         snippet: Some(sanitize_for_agent(content, 140)),
@@ -2448,12 +2575,19 @@ pub fn is_ai_instruction_file(path_low: &str, file_name: &str) -> bool {
         "skill.md"
             | "agents.md"
             | "claude.md"
+            | "claude.local.md"
+            | "gemini.md"
+            | "copilot-instructions.md"
             | ".cursorrules"
             | ".windsurfrules"
+            | ".clinerules"
+            | ".roorules"
+            | "opencode.json"
             | ".mcp.json"
             | "mcp.json"
             | "hooks.json"
-    ) || path_low.starts_with(".claude/")
+    ) || file_name.ends_with(".instructions.md")
+        || path_low.starts_with(".claude/")
         || path_low.contains("/.claude/")
         || path_low.starts_with(".cursor/")
         || path_low.contains("/.cursor/")
@@ -2461,6 +2595,18 @@ pub fn is_ai_instruction_file(path_low: &str, file_name: &str) -> bool {
         || path_low.contains("/.agents/")
         || path_low.starts_with(".codex/")
         || path_low.contains("/.codex/")
+        || path_low.starts_with(".gemini/")
+        || path_low.contains("/.gemini/")
+        || path_low.starts_with(".opencode/")
+        || path_low.contains("/.opencode/")
+        || path_low.starts_with(".kiro/")
+        || path_low.contains("/.kiro/")
+        || path_low.starts_with(".roo/")
+        || path_low.contains("/.roo/")
+        || path_low.starts_with(".windsurf/")
+        || path_low.contains("/.windsurf/")
+        || path_low.starts_with(".github/instructions/")
+        || path_low.contains("/.github/instructions/")
 }
 
 pub fn is_build_or_ci_surface(path_low: &str, file_name: &str) -> bool {
