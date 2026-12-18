@@ -1,62 +1,158 @@
-# frisk
+<div align="center">
 
-**Pat down every GitHub repo before your AI agent touches it.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/frisk-logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/frisk-logo-light.svg">
+  <img alt="frisk — Pre-clone Git quarantine for AI agents" src="docs/assets/frisk-logo-dark.svg" width="420">
+</picture>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust 1.80+](https://img.shields.io/badge/Rust-1.80%2B-orange.svg)](Cargo.toml)
-[![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](.github/workflows/release.yml)
+### **Pat down every GitHub repo before your AI agent touches it.**
 
-`clone / pull → --no-checkout quarantine → deterministic 5-layer scan → pass or sanitized deny`
+[![CI](https://github.com/roothere/frisk/actions/workflows/ci.yml/badge.svg)](https://github.com/roothere/frisk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/roothere/frisk?color=38bdf8)](https://github.com/roothere/frisk/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+[![Rust 1.80+](https://img.shields.io/badge/Rust-1.80%2B-f97316.svg)](Cargo.toml)
+[![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8b5cf6.svg)](llms.txt)
 
-One single Rust binary using your existing `git` installation. **No LLM required. Not a sandbox.**
+<p>
+  <a href="#try-it-in-5-seconds-offline">Offline Demo</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="#for-humans-cli--hooks">For Humans</a> ·
+  <a href="#for-ai-agents-mcp--llmstxt">For AI Agents</a> ·
+  <a href="docs/detections.md">Detections</a> ·
+  <a href="#how-frisk-compares">Compare</a> ·
+  <a href="#install--verify">Install</a>
+</p>
 
-> **Trust contract:** **`GREEN` means no known indicator was found — not that a repository is safe.** `frisk` is a fast pre-execution static/heuristic gate; pair it with OS isolation and package-install guards.
+<img src="docs/assets/frisk-demo.gif" alt="Real frisk demo: clean control passes GREEN in 0.22s, hostile lure blocked RED with 6 findings, and Claude Code PreToolUse hook denies git -c core.sshCommand RCE" width="880">
+
+<sub><i>100% real terminal output from <code>frisk demo --offline</code> and <code>frisk hook --harness claude</code> — zero LLM required.</i></sub>
+
+</div>
 
 ---
 
-## Try It Safely in 5 Seconds (Zero Config Changes, Offline)
+**`dcg`** stops AI coding agents from *destroying* your machine (`rm -rf`, `git reset --hard`).
+**`frisk`** stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git fetch`/`pull`, `npm install owner/repo`).
+
+One single ~4.9 MB Rust binary using your existing `git`. **No LLM required. Not a sandbox.**
+
+> **Trust contract:** **`GREEN` means no known indicator was found — not that a repository is guaranteed safe.** `frisk` is a fast deterministic static/heuristic gate; pair it with OS isolation, `dcg`, and `pmg`. See [SECURITY.md](SECURITY.md).
+
+---
+
+## Try It in 5 Seconds (Offline, Zero Config Changes)
+
+Before touching any agent settings, test `frisk` against inert local fixtures (nothing is executed, nothing is installed, temp directory auto-cleans):
 
 ```bash
 frisk demo --offline
 ```
 
-`frisk demo --offline` generates two inert local fixture repositories in a temporary directory (`demo-clean-lib` and `demo-hostile-lure` containing non-executable `.vscode/tasks.json`, a fake `.woff2` JS dropper, invisible Unicode Tag smuggling in `SKILL.md`, and an `npm postinstall` curl-pipe dropper), audits both in quarantine, displays sanitized verdicts, and deletes the temporary directory.
+It creates two temporary local Git repos (`demo-clean-lib` and `demo-hostile-lure` with `.vscode/tasks.json`, a disguised `.woff2` JS dropper, invisible `U+E0042` Unicode Tag smuggling in `SKILL.md`, and `npm postinstall` `curl | sh`), scans both inside `--no-checkout` quarantine, and shows the exact verdicts.
 
 ---
 
-## Where It Fits
+## How It Works
 
-`dcg` stops AI coding agents from *destroying* your machine (`rm -rf`, `git reset --hard`).
-**`frisk` stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git fetch`/`pull`, `npm install owner/repo`).**
+<div align="center">
+  <img src="docs/assets/how-it-works.svg" alt="How frisk works: Agent command -> raw-byte prefilter -> no-checkout quarantine 5-layer scan -> GREEN allow or RED sanitized deny" width="900">
+</div>
 
-```mermaid
-flowchart LR
-  A[Agent shell tool call] --> B{frisk raw-byte prefilter}
-  B -->|non-git command| P[fast pass-through]
-  B -->|clone / pkg git| Q[--no-checkout quarantine]
-  B -->|pull / merge / rebase| F[hardened fetch + HEAD..upstream diff]
-  Q --> S[5-layer scan: time, identity, dev/AI surfaces, payloads, lockfiles/OSV]
-  F --> S
-  S -->|GREEN| G[allow operation]
-  S -->|RED or strict YELLOW| D[deny with sanitized findings]
+In plain English:
+1. **Intercepts before files touch disk:** When an AI agent (or you) runs `git clone`, `gh repo clone`, `git fetch`/`pull`, `npm i owner/repo`, `pip install git+...`, `npx degit`, or a GitHub `/archive/` download — even wrapped in `sudo`, `env`, `bash -xc`, or `pwsh -EncodedCommand` — `frisk` steps in first. Non-git commands (`ls`, `rg`, `git status`, `cargo test`) pass through in **<2 ms** via a zero-allocation byte prefilter.
+2. **Quarantines with zero checkout:** Remote clones run with `--no-checkout --depth 1`, `core.hooksPath=/dev/null` (`NUL` on Windows), `core.fsmonitor=false`, `protocol.file.allow=never`, `GIT_NO_LAZY_FETCH=1`, and hard subprocess timeouts. No working-tree files are written to your workspace during scanning.
+3. **Scans 5 deterministic layers in memory:** Blobs stream through `git cat-file --batch` into SIMD `aho-corasick` + `RegexSet` detectors + 4 KiB magic-byte asset checks + lockfile/OSV checks + server-observed GitHub `pushed_at` cooldown.
+4. **Allows exact SHA or returns a sanitized deny:** Clean repos proceed (and `frisk pull --green` logs the exact SHA for instant `frisk undo`). Hostile repos are blocked and every filename, URL, and snippet in the denial is stripped of invisible Unicode Tags/BiDi so a malicious repo cannot prompt-inject your agent through error output.
+
+---
+
+## For Humans (CLI & Hooks)
+
+### Automatic Agent Hooks (`frisk install-hooks`)
+Native hook installers for **Claude Code** (`PreToolUse`), **Gemini CLI** (`BeforeTool`), and **Cursor** (`beforeShellExecution`):
+
+```bash
+# Preview changes without modifying any files
+frisk install-hooks --all-agents --dry-run
+
+# Install once (supports --claude, --gemini, --cursor, --strict)
+frisk install-hooks --all-agents
 ```
 
-### Comparison With Adjacent Tools
+### Daily CLI Commands
+```bash
+frisk init --root /path/to/oss-repos            # Auto-detect your GitHub handle (auto-skips own repos)
+frisk clone --audit-only https://github.com/o/r # Quarantine audit without checking out any files
+frisk clone https://github.com/o/r ./dest       # Audit in quarantine -> promote to ./dest only if clean
+frisk check                                     # Parallel pre-pull audit across all tracked OSS clones
+frisk inspect <repo> --diff                     # Sanitized findings + flagged diff
+frisk pull --green                              # Fast-forward GREEN repos only (hooks disabled + SHA ledger)
+frisk undo --last                               # Instant rollback via local SHA ledger
+```
+
+---
+
+## For AI Agents (`MCP` + `llms.txt`)
+
+> **Machine-readable spec for agents:** read [`llms.txt`](llms.txt) directly for exact CLI flags, MCP schemas, hook JSON shapes, and exit codes in ~100 lines.
+
+### Built-in Stdio MCP Server (`frisk mcp`)
+Works with **any MCP client** (Claude Code, Codex CLI, Antigravity, Cursor, OpenCode, Kiro, Windsurf).
+Speaks **MCP `2025-11-25`** (backward-negotiated to `2024-11-05`), ships proper `annotations` (`readOnlyHint` / `destructiveHint`), returns **compact grouped JSON by default** so fleet scans don't blow up your context window (pass `"full": true` for raw arrays), and sets `isError: false` on completed `RED` audits (verdict lives in `"risk": "red"`).
+
+```json
+{
+  "mcpServers": {
+    "frisk": {
+      "command": "frisk",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+| MCP Tool | Mode | Purpose |
+|---|---|---|
+| `frisk_audit_repo` | Read-only | `--no-checkout` quarantine audit of any Git URL or `owner/repo` |
+| `frisk_clone` | Write | Quarantine-audit and clone into `dest` ONLY if clean (refuses `RED`) |
+| `frisk_check_fleet` | Read-only | Parallel scan of tracked local OSS repos (supports `repos` filter) |
+| `frisk_inspect` | Read-only | Detailed findings + optional bounded sanitized diff for one repo |
+| `frisk_pull_green` | Mutating | Fast-forward `GREEN` repos with hooks disabled + rollback SHA ledger |
+| `frisk_undo` | Mutating | Roll back the latest pull (or a named repo) via the local SHA ledger |
+
+---
+
+## 5-Layer Defense Summary
+
+Full rule catalog with examples and rule codes: **[docs/detections.md](docs/detections.md)**.
+
+| Layer | What It Catches |
+|---|---|
+| **1. Time & Reputation** | Server-observed GitHub `pushed_at` cooldown (immune to `GIT_AUTHOR_DATE` backdating), committer+author timestamp check, `<7d` fresh repo, `disabled` repo, star-farm velocity anomaly |
+| **2. Identity & History** | `FORCE_PUSH_OR_DIVERGED`, `FIRST_TIME_AUTHOR` (vs 500-commit history), `SIGNATURE_DROP` |
+| **3. Dev, IDE & AI Surfaces** | `.vscode/tasks.json` & `settings.json` RCE, `.devcontainer`, `.cargo/config.toml`, `.npmrc`, `.envrc`, `CMakeLists.txt`, MSBuild `<Exec>`, Unity `Editor/*.cs`, `pyproject.toml`, `.gitattributes`, submodules, escaping symlinks, compiled binaries, and **all 2026 AI configs** (`.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.agents/`, `.opencode/`, `.kiro/`, `.roo/`, `.windsurf/`, `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `opencode.json`, `copilot-instructions.md`, `.mcp.json`) |
+| **4. Payloads, Stego & Lockfiles** | Off-screen whitespace payloads, 4 KiB magic-byte check on fake `.woff2`/`.png`/`.ttf` assets, JS `_0x` / `Buffer.from` / `vm.runInContext` / Python `__import__`/`pickle`, **AI-CLI yolo-mode weaponization** (`claude --dangerously-skip-permissions`, `gemini --yolo`), **Shai-Hulud cred harvesters** (`~/.npmrc`, `~/.config/gh`, `~/.kube/config`, `trufflehog`), **CamoLeak Markdown image beacons**, Unicode Tag / Variation Selector / BiDi Trojan Source smuggling, native GitHub Actions `pull_request_target` & expression injection checks, `package.json` lifecycle hooks & `bin` shadowing, plus untrusted URLs/registries across 11 lockfile formats |
+| **5. Private Rules & Threat Intel** | Local `~/.config/frisk/rules.toml` (never public) + built-in OSV.dev batch API (`MAL-*` → `RED`) + optional `zizmor` / `osv-scanner` (`--external`) + optional BYO-LLM `frisk explain` |
+
+---
+
+## How `frisk` Compares
 
 | Tool | Primary Control Point | Relationship to `frisk` |
 |---|---|---|
-| **`frisk`** | Pre-clone `--no-checkout` quarantine, pre-merge `HEAD..@{u}` audit, agent hooks & stdio MCP | Inbound Git repository gate; static/heuristic, not a sandbox |
-| [`dcg`](https://github.com/Dicklesworthstone/destructive_command_guard) | Blocks destructive shell/Git/filesystem commands before execution | Complementary — run both together |
-| [`pmg`](https://github.com/safedep/pmg) | Intercepts `npm`/`pip`/`uv` registry installs with threat intel & cooldowns | Complementary — guards package-install phase after clone |
-| [`zizmor`](https://github.com/zizmorcore/zizmor) | Deep static analysis for GitHub Actions / CI workflows | Complementary — integrated optionally inside `frisk` (`--external`) |
-| `snare` / `gitshield` | Repo-borne dropper scanning (obfuscated configs, fake fonts, VS Code loaders) | Overlapping dropper classes; `frisk` adds agent hooks, pre-pull SHA ledger & MCP |
+| **`frisk`** | Pre-clone `--no-checkout` quarantine, pre-merge `HEAD..@{u}` audit, agent hooks & stdio MCP | Inbound Git repo gate; static/heuristic, not a sandbox |
+| [`dcg`](https://github.com/Dicklesworthstone/destructive_command_guard) | Blocks destructive shell/Git/filesystem commands | Complementary — run together |
+| [`pmg`](https://github.com/safedep/pmg) | Intercepts `npm`/`pip`/`uv` package registry installs | Complementary — guards dependency install after clone |
+| [`zizmor`](https://github.com/zizmorcore/zizmor) | Deep static analysis for CI/CD workflows | Complementary — integrated optionally via `--external` |
+| `snare` / `gitshield` | Repo-borne dropper scanners (obfuscated configs, fake fonts) | Overlapping dropper classes; `frisk` adds agent hooks, pre-pull SHA ledger & MCP |
 
 ---
 
 ## Install & Verify
 
-### Option 1 — Prebuilt Release Binary + SHA-256 Verification
-Download the matching archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/roothere/frisk/releases) (all release artifacts include GitHub Artifact Attestations):
+### Option 1 — Prebuilt Binary + SHA-256 Check (Recommended)
+Download your platform archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/roothere/frisk/releases) (6 targets: Linux x86_64 gnu/musl, Linux aarch64, macOS Intel/Apple Silicon, Windows x86_64; every artifact ships with GitHub Artifact Attestations):
 
 ```bash
 # Linux / macOS
@@ -74,75 +170,29 @@ cd frisk
 cargo install --path . --locked
 ```
 
----
+<details>
+<summary><strong>Private Custom Rules &amp; Exit Codes</strong></summary>
 
-## Two Ways AI Agents Use `frisk`
+Add private local regex rules in `~/.config/frisk/rules.toml` (invisible to attackers inspecting public source):
 
-### 1. Automatic Agent Hook (`frisk install-hooks`)
-Supported native hook installers: **Claude Code** (`~/.claude/settings.json` `PreToolUse`), **Gemini CLI** (`~/.gemini/settings.json` `BeforeTool`), and **Cursor** (`~/.cursor/hooks.json` `beforeShellExecution`).
-
-```bash
-# Preview first without modifying files
-frisk install-hooks --all-agents --dry-run
-
-# Install for Claude Code, Gemini CLI, and/or Cursor
-frisk install-hooks --claude --gemini --cursor
+```toml
+[[rules]]
+code = "INTERNAL_C2_INDICATOR"
+severity = "red"
+pattern = "evil-c2\\.example"
+title = "Matched private threat-intel rule"
 ```
 
-- **Fast path:** Benign commands (`ls`, `rg`, `git status`, `cargo test`) exit `0` via a zero-allocation byte prefilter before `clap`, config I/O, or JSON parsing.
-- **Broad interception:** Catches `git clone`, `gh repo clone`, `git fetch` (including dangerous `-c core.sshCommand` / `--upload-pack` / `--exec-path` flags), `git pull`, `git fetch && git merge/rebase/checkout`, `git submodule add/update`, `npm/pnpm/yarn/bun install owner/repo`, `pip/uv git+...`, `npx degit/giget`, `cargo install --git`, and GitHub `/archive/` downloads — even through `env`, `sudo`, `nice`, `timeout`, `exec`, `bash -c`/`-xc`, `pwsh -EncodedCommand`, and chained commands.
-- **No working-tree checkout during audit:** Quarantine clones use `--no-checkout --depth 1` with `core.hooksPath=/dev/null` (`NUL` on Windows), `core.fsmonitor=false`, `protocol.file.allow=never`, `GIT_NO_LAZY_FETCH=1`, and bounded subprocess timeouts.
-- **Sanitized deny JSON:** Emits harness-specific deny JSON (`Claude` / `Gemini` / `Cursor`) on stdout with exit `0` (per official hook contracts) and strips invisible Unicode Tags/BiDi/control chars from paths, URLs, and titles to block prompt injection through error messages.
-
-### 2. Built-in Stdio MCP Server (`frisk mcp`)
-Works with **any** MCP-compatible agent (Claude Code, Codex CLI, Antigravity, Cursor, OpenCode, Kiro, Windsurf). Speaks MCP `2025-11-25` (with backward negotiation to `2024-11-05`), compact context-safe JSON by default (pass `full: true` for verbose raw arrays), and proper tool `annotations` (`readOnlyHint` / `destructiveHint`).
-
-```json
-{
-  "mcpServers": {
-    "frisk": {
-      "command": "frisk",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-Tools exposed: `frisk_audit_repo`, `frisk_clone`, `frisk_check_fleet` (supports `repos` filter), `frisk_inspect`, `frisk_pull_green`, `frisk_undo`.
-
----
-
-## 5-Layer Detection Overview (Zero LLM Required)
-
-1. **Time & Reputation:** Server-observed GitHub `pushed_at` cooldown (cannot be forged by `GIT_AUTHOR_DATE`), committer+author timestamp check on pull diffs, `<7d` fresh repo alert, `disabled` repo check, and star-farm velocity anomaly.
-2. **Identity & Git History:** `FORCE_PUSH_OR_DIVERGED`, `FIRST_TIME_AUTHOR`, and `SIGNATURE_DROP` before fast-forward merge.
-3. **Dev, IDE, Build & AI Attack Surfaces:** `.vscode/tasks.json` & `.vscode/settings.json`, `.devcontainer/devcontainer.json`, `.cargo/config.toml`, `.npmrc`/`.yarnrc`, `.envrc`, `.lfsconfig`, `.pth`, `CMakeLists.txt`, MSBuild `<Exec>`, Unity `Editor/*.cs` (`[InitializeOnLoad]` + `Process.Start`), `pyproject.toml` custom `build-backend`, Rust `proc-macro`, `.gitattributes` filters, submodules, escaping symlinks, compiled binaries, and 2026 AI configs (`.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.agents/`, `.opencode/`, `.kiro/`, `.roo/`, `.windsurf/`, `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `opencode.json`, `copilot-instructions.md`, `.mcp.json`).
-4. **Payloads, Obfuscation & Steganography:** Off-screen whitespace payloads (`postcss.config.js`/`vite.config.ts`), 4 KiB magic-byte check on disguised assets (`.woff2`/`.png`/`.jpg`/`.ttf`), JS `_0x` obfuscation, hex/unicode cascades, `Buffer.from([...])`, `vm.runInContext`, Python `__import__`/`pickle`, AI-CLI yolo-mode weaponization (`claude --dangerously-skip-permissions`, `gemini --yolo`, `codex --dangerously-bypass-approvals-and-sandbox`), credential harvesters (`~/.ssh`, `~/.aws`, `~/.npmrc`, `~/.config/gh`, `~/.git-credentials`, `~/.kube/config`, `trufflehog`), CamoLeak Markdown image beacons, Unicode Tag (`U+E0000..U+E007F`), Variation Selectors (`U+E0100..U+E01EF`), Trojan Source BiDi, hidden HTML-comment prompt injection, native GitHub Actions `pull_request_target` & expression injection checks, `package.json` lifecycle hooks (`preinstall`/`postinstall`/`prepare`/`prepack`/`prepublishOnly`) & `bin` shadowing, plus untrusted URL/git checks across `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `Cargo.lock`, `requirements.txt`, `uv.lock`, `poetry.lock`, `go.mod`, `composer.lock`, and `Gemfile.lock`.
-5. **Private Rules & Optional Scanners:** Local private `~/.config/frisk/rules.toml` + built-in OSV.dev batch check (`MAL-*` → `RED`, CVEs → `YELLOW`) + optional `zizmor` / `osv-scanner` (`--external`) + optional BYO-LLM `frisk explain`.
-
----
-
-## CLI Quick Reference
-
-```bash
-frisk demo --offline                            # Zero-risk offline self-demo (GREEN + RED)
-frisk init --root /path/to/oss-repos            # Auto-detect your GitHub handle (skip own repos)
-frisk clone --audit-only https://github.com/o/r # Quarantine audit without checkout
-frisk clone https://github.com/o/r ./dest       # Audit + promote to ./dest only if clean
-frisk check                                     # Parallel scan of all tracked OSS clones
-frisk inspect <repo> --diff                     # Sanitized findings + flagged diff
-frisk pull --green                              # Safe ff-only update + SHA rollback ledger
-frisk undo --last                               # Instant rollback via local SHA ledger
-```
-
-### Exit Codes
-
-| Mode | `0` | `2` | `3` |
+| Mode | Exit `0` | Exit `2` | Exit `3` |
 |---|---|---|---|
-| CLI (`check`, `inspect`, `clone`) | `GREEN` / `CURRENT` / cloned | `YELLOW` warning | `RED` critical / blocked |
-| Hook (`frisk hook`) | Pass-through OR structured JSON `deny` on stdout (per Claude/Gemini/Cursor specs) | Fallback block without JSON | — |
+| CLI (`check`, `inspect`, `clone`) | `GREEN` / `UP_TO_DATE` / cloned | `YELLOW` warning | `RED` critical / blocked |
+| Hook (`frisk hook`) | Pass-through OR structured JSON `deny` on stdout (Claude/Gemini/Cursor spec) | Fallback block without JSON | — |
+
+</details>
+
+---
 
 ## Security & License
 
-See [SECURITY.md](SECURITY.md) for threat model, network egress details, and reporting bypasses.
-Licensed under [MIT](LICENSE).
+- Threat model, network egress list, and vulnerability reporting: **[SECURITY.md](SECURITY.md)**
+- Licensed under **[MIT](LICENSE)**
