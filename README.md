@@ -157,10 +157,10 @@ Download your platform archive and `SHA256SUMS.txt` from [GitHub Releases](https
 ```bash
 # Linux / macOS
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf frisk-v0.2.0-<target>.tar.gz
+tar -xzf frisk-v0.2.1-<target>.tar.gz
 
 # Windows (PowerShell)
-Get-FileHash frisk-v0.2.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash frisk-v0.2.1-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
 ### Option 2 — Build From Source (Rust 1.80+)
