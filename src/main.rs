@@ -237,12 +237,7 @@ fn try_fast_hook_prefilter() -> FastHookCheck {
     if io::stdin().read_to_string(&mut raw).is_err() {
         return FastHookCheck::FastPass;
     }
-    let bytes = raw.as_bytes();
-    if bytes.is_empty()
-        || (!hook::contains_ascii_ci(bytes, b"clone")
-            && !hook::contains_ascii_ci(bytes, b"pull")
-            && !hook::contains_ascii_ci(bytes, b"\\u00"))
-    {
+    if !hook::raw_payload_may_need_inspection(raw.as_bytes()) {
         return FastHookCheck::FastPass;
     }
     FastHookCheck::InspectWithStdin(raw)

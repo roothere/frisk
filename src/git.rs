@@ -58,6 +58,8 @@ pub struct ChangedFile {
     pub status: String,
     pub path: String,
     pub old_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_mode: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,7 @@ pub struct AddedLine {
 
 #[derive(Debug, Clone)]
 pub struct TreeEntry {
+    pub mode: String,
     pub oid: String,
     pub path: String,
     pub size: u64,
@@ -775,15 +778,17 @@ pub fn ls_tree_head(repo: &Path) -> Result<Vec<TreeEntry>> {
             continue;
         };
         let mut parts = meta.split_whitespace();
-        let _mode = parts.next();
+        let mode = parts.next().unwrap_or("");
         let obj_type = parts.next().unwrap_or("");
         let oid = parts.next().unwrap_or("");
         let size_str = parts.next().unwrap_or("0");
-        if obj_type != "blob" || oid.is_empty() {
+        // Include both regular/symlink blobs (`100644`/`100755`/`120000`) and submodule gitlinks (`160000` commit)
+        if (obj_type != "blob" && obj_type != "commit") || oid.is_empty() {
             continue;
         }
         let size = size_str.parse::<u64>().unwrap_or(0);
         entries.push(TreeEntry {
+            mode: mode.to_string(),
             oid: oid.to_string(),
             path: path.to_string(),
             size,
@@ -794,10 +799,41 @@ pub fn ls_tree_head(repo: &Path) -> Result<Vec<TreeEntry>> {
 
 /// Streams any number of Git blobs (by OID or `rev:path` spec) through ONE persistent
 /// `git cat-file --batch` subprocess, reusing a single buffer and avoiding pipe deadlocks.
+/// Blobs larger than `max_blob_bytes` are drained without invoking `on_blob`.
 pub fn cat_file_batch_each<S, F>(
     repo: &Path,
     specs: &[S],
     max_blob_bytes: usize,
+    on_blob: F,
+) -> Result<()>
+where
+    S: AsRef<str> + Sync,
+    F: FnMut(usize, &[u8]),
+{
+    cat_file_batch_impl(repo, specs, max_blob_bytes, false, on_blob)
+}
+
+/// Streams the first `prefix_bytes` of any number of Git blobs regardless of total blob size
+/// (draining the remaining tail directly to `io::sink()`), defeating size-padding evasion on
+/// binary asset magic-byte checks (e.g. a 20 MiB padded fake `.woff2` or `.png`).
+pub fn cat_file_batch_prefix_each<S, F>(
+    repo: &Path,
+    specs: &[S],
+    prefix_bytes: usize,
+    on_blob: F,
+) -> Result<()>
+where
+    S: AsRef<str> + Sync,
+    F: FnMut(usize, &[u8]),
+{
+    cat_file_batch_impl(repo, specs, prefix_bytes, true, on_blob)
+}
+
+fn cat_file_batch_impl<S, F>(
+    repo: &Path,
+    specs: &[S],
+    max_bytes: usize,
+    emit_prefix_on_overflow: bool,
     mut on_blob: F,
 ) -> Result<()>
 where
@@ -888,13 +924,20 @@ where
                 continue;
             };
 
-            if size <= max_blob_bytes as u64 {
+            if size <= max_bytes as u64 {
                 let sz = size as usize;
                 buf.resize(sz, 0);
                 if sz > 0 {
                     reader.read_exact(&mut buf)?;
                 }
                 let _ = reader.read_exact(&mut lf);
+                on_blob(orig_idx, &buf);
+            } else if emit_prefix_on_overflow && max_bytes > 0 {
+                buf.resize(max_bytes, 0);
+                reader.read_exact(&mut buf)?;
+                let remaining = size.saturating_sub(max_bytes as u64).saturating_add(1);
+                let mut taker = reader.by_ref().take(remaining);
+                io::copy(&mut taker, &mut io::sink())?;
                 on_blob(orig_idx, &buf);
             } else {
                 let mut taker = reader.by_ref().take(size.saturating_add(1));
@@ -1183,20 +1226,27 @@ pub fn recent_signature_stats(repo: &Path, head: &str) -> (usize, usize) {
 
 pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<ChangedFile>> {
     let range = format!("{head}..{upstream}");
-    let out = run_git_stdout(
-        repo,
-        &["diff", "--name-status", "--no-renames", &range],
-        true,
-    )?;
+    // `--raw` gives exact file modes (`120000` symlink, `160000` gitlink submodule) in the same single call!
+    let out = run_git_stdout(repo, &["diff", "--raw", "--no-renames", &range], true)?;
     let mut files = Vec::new();
     for line in out.lines() {
-        if line.trim().is_empty() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let mut parts = line.splitn(3, '\t');
-        let status = parts.next().unwrap_or("").trim().to_string();
-        let path = parts.next().unwrap_or("").trim().to_string();
-        let extra = parts.next().map(|s| s.trim().to_string());
+        // Format: `:<old_mode> <new_mode> <old_oid> <new_oid> <status>\t<path>`
+        let Some((meta, paths_part)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let meta_parts: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+        if meta_parts.len() < 5 {
+            continue;
+        }
+        let new_mode = meta_parts[1];
+        let status = meta_parts[4].to_string();
+        let mut p_iter = paths_part.splitn(2, '\t');
+        let path = p_iter.next().unwrap_or("").trim().to_string();
+        let extra = p_iter.next().map(|s| s.trim().to_string());
         if !path.is_empty() {
             let (final_path, old_path) = if let Some(new_p) = extra {
                 (new_p, Some(path))
@@ -1207,6 +1257,11 @@ pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<Chan
                 status,
                 path: final_path,
                 old_path,
+                new_mode: if new_mode == "000000" {
+                    None
+                } else {
+                    Some(new_mode.to_string())
+                },
             });
         }
     }
@@ -1215,20 +1270,18 @@ pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<Chan
 
 /// Streams added lines from `git diff -U0` directly into `on_line(file, line_no, added_content)`
 /// with ZERO per-line heap allocation and kills `git diff` immediately once 4 MiB is read.
-/// Excludes giant lockfiles, sourcemaps, minified bundles, and SVGs (lockfiles are audited by
-/// `osv-scanner` and tracked in `deps_changed`, keeping the 4 MiB budget focused on real code).
+/// Excludes giant lockfiles (audited separately by OSV + untrusted-registry check), sourcemaps,
+/// and `.min.css`, while KEEPING `.svg` and `.min.js` scannable!
 pub fn stream_added_diff_lines<F>(
     repo: &Path,
     head: &str,
     upstream: &str,
-    mut on_line: F,
+    on_line: F,
 ) -> Result<bool>
 where
     F: FnMut(&str, usize, &str),
 {
-    const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
     let range = format!("{head}..{upstream}");
-
     let mut cmd = hardened_git_cmd(Some(repo), true);
     cmd.args([
         "diff",
@@ -1246,14 +1299,55 @@ where
         ":(exclude,glob)**/Cargo.lock",
         ":(exclude,glob)**/poetry.lock",
         ":(exclude,glob)**/uv.lock",
-        ":(exclude,glob)**/*.min.js",
-        ":(exclude,glob)**/*.min.mjs",
         ":(exclude,glob)**/*.min.css",
         ":(exclude,glob)**/*.map",
-        ":(exclude,glob)**/*.svg",
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    ]);
+    stream_diff_cmd(cmd, repo, 4 * 1024 * 1024, on_line)
+}
+
+/// Targeted anti-stuffing diff pass for specific high-risk files when the primary 4 MiB diff
+/// was truncated by an attacker's giant benign padding file (`000_junk.txt` + `zzz_backdoor.js`).
+pub fn stream_added_diff_for_files<F>(
+    repo: &Path,
+    head: &str,
+    upstream: &str,
+    files: &[&str],
+    on_line: F,
+) -> Result<bool>
+where
+    F: FnMut(&str, usize, &str),
+{
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let range = format!("{head}..{upstream}");
+    let mut cmd = hardened_git_cmd(Some(repo), true);
+    cmd.args([
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-renames",
+        "--diff-filter=AMCR",
+        &range,
+        "--",
+    ]);
+    for f in files.iter().take(120) {
+        cmd.arg(f);
+    }
+    stream_diff_cmd(cmd, repo, 2 * 1024 * 1024, on_line)
+}
+
+fn stream_diff_cmd<F>(
+    mut cmd: Command,
+    repo: &Path,
+    max_diff_bytes: usize,
+    mut on_line: F,
+) -> Result<bool>
+where
+    F: FnMut(&str, usize, &str),
+{
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
 
     let mut child = cmd
         .spawn()
@@ -1277,7 +1371,7 @@ where
             break;
         }
         bytes_read = bytes_read.saturating_add(n);
-        if bytes_read > MAX_DIFF_BYTES {
+        if bytes_read > max_diff_bytes {
             truncated = true;
             break;
         }
