@@ -109,5 +109,6 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/frisk-*.tar.gz dist/frisk-*.zip dist/SHA256SUMS.txt --generate-notes
+        run: gh release create "$TAG" --title "frisk $TAG" dist/frisk-*.tar.gz dist/frisk-*.zip dist/SHA256SUMS.txt --generate-notes
