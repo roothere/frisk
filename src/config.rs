@@ -1,3 +1,4 @@
+use crate::scanner::Severity;
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,7 @@ pub struct CustomRulesFile {
 #[derive(Debug, Clone)]
 pub struct CompiledCustomRule {
     pub code: String,
-    pub is_red: bool,
+    pub severity: Severity,
     pub regex: Regex,
     pub title: String,
     pub detail: String,
@@ -215,7 +216,13 @@ fn compile_custom_rules(p: &Path) -> Vec<CompiledCustomRule> {
         match Regex::new(&spec.pattern) {
             Ok(re) => out.push(CompiledCustomRule {
                 code: spec.code,
-                is_red: spec.severity.eq_ignore_ascii_case("red"),
+                severity: if spec.severity.eq_ignore_ascii_case("red") {
+                    Severity::Red
+                } else if spec.severity.eq_ignore_ascii_case("info") {
+                    Severity::Info
+                } else {
+                    Severity::Yellow
+                },
                 regex: re,
                 title: spec.title,
                 detail: if spec.detail.is_empty() {

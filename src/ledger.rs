@@ -69,26 +69,110 @@ pub fn read_entries_from(path: &Path) -> Result<Vec<LedgerEntry>> {
 }
 
 pub fn find_undo_candidate(entries: &[LedgerEntry], repo_filter: Option<&str>) -> Option<LedgerEntry> {
-    let filter_low = repo_filter.map(|s| s.trim().to_lowercase());
-    let mut undone_repos: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    for entry in entries.iter().rev() {
-        let key = entry.repo_path.to_lowercase();
-        if let Some(ref f) = filter_low {
-            if entry.repo_name.to_lowercase() != *f && !key.contains(f) {
-                continue;
+    let filter_low = match repo_filter {
+        Some(raw) => {
+            let t = raw.trim().to_lowercase();
+            if t.is_empty() {
+                return None;
             }
+            Some(t)
         }
-        match entry.action {
-            LedgerAction::Undo => {
-                undone_repos.insert(key);
+        None => None,
+    };
+
+    // Pass 1: if filter is specified, prefer exact case-insensitive repo_name match first;
+    // Pass 2: fall back to path/name substring match.
+    let modes: &[bool] = if filter_low.is_some() {
+        &[true, false]
+    } else {
+        &[false]
+    };
+
+    for &exact_only in modes {
+        let mut undo_balance: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
+        for entry in entries.iter().rev() {
+            let key = entry.repo_path.to_lowercase();
+            if let Some(ref f) = filter_low {
+                let name_low = entry.repo_name.to_lowercase();
+                let matched = if exact_only {
+                    name_low == *f
+                } else {
+                    name_low == *f || name_low.contains(f) || key.contains(f)
+                };
+                if !matched {
+                    continue;
+                }
             }
-            LedgerAction::Pull => {
-                if !undone_repos.contains(&key) {
+            match entry.action {
+                LedgerAction::Undo => {
+                    *undo_balance.entry(key).or_insert(0) += 1;
+                }
+                LedgerAction::Pull => {
+                    if let Some(bal) = undo_balance.get_mut(&key) {
+                        if *bal > 0 {
+                            *bal -= 1;
+                            continue;
+                        }
+                    }
                     return Some(entry.clone());
                 }
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn mk(action: LedgerAction, name: &str, before: &str, after: &str) -> LedgerEntry {
+        LedgerEntry {
+            timestamp: Utc::now(),
+            action,
+            repo_name: name.into(),
+            repo_path: format!("/repos/{name}"),
+            branch: Some("main".into()),
+            upstream_ref: Some("origin/main".into()),
+            before_sha: before.into(),
+            after_sha: after.into(),
+            risk: "green".into(),
+        }
+    }
+
+    #[test]
+    fn undo_candidate_rejects_empty_prefers_exact_and_tracks_multi_undo_balance() {
+        let entries = vec![
+            mk(LedgerAction::Pull, "cli", "aaa", "bbb"),
+            mk(LedgerAction::Pull, "cli", "bbb", "ccc"),
+            mk(LedgerAction::Pull, "awesome-cli", "111", "222"),
+        ];
+
+        // Empty/whitespace filter returns None instead of matching everything
+        assert!(find_undo_candidate(&entries, Some("")).is_none());
+        assert!(find_undo_candidate(&entries, Some("   ")).is_none());
+
+        // Exact repo_name match beats newer substring match (`cli` beats `awesome-cli`)
+        let c = find_undo_candidate(&entries, Some("cli")).unwrap();
+        assert_eq!(c.repo_name, "cli");
+        assert_eq!(c.after_sha, "ccc");
+
+        // Multi-undo balance: 2 pulls on `cli` -> 1st undo unwinds bbb->ccc, 2nd unwinds aaa->bbb, 3rd is None
+        let mut log = vec![
+            mk(LedgerAction::Pull, "cli", "aaa", "bbb"),
+            mk(LedgerAction::Pull, "cli", "bbb", "ccc"),
+        ];
+        let u1 = find_undo_candidate(&log, Some("cli")).unwrap();
+        assert_eq!((u1.before_sha.as_str(), u1.after_sha.as_str()), ("bbb", "ccc"));
+        log.push(mk(LedgerAction::Undo, "cli", "ccc", "bbb"));
+
+        let u2 = find_undo_candidate(&log, Some("cli")).unwrap();
+        assert_eq!((u2.before_sha.as_str(), u2.after_sha.as_str()), ("aaa", "bbb"));
+        log.push(mk(LedgerAction::Undo, "cli", "bbb", "aaa"));
+
+        assert!(find_undo_candidate(&log, Some("cli")).is_none());
+    }
 }

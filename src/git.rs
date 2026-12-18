@@ -112,6 +112,14 @@ fn hardened_git_cmd(repo: Option<&Path>, allow_local_protocol: bool) -> Command 
         HOOKS_PATH_CONFIG,
         "-c",
         "core.quotepath=false",
+        "-c",
+        "color.ui=never",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
     ]);
     if !allow_local_protocol {
         cmd.args(["-c", "protocol.file.allow=never"]);
@@ -235,12 +243,76 @@ fn resolve_git_dir(repo: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Resolves the shared `commondir` for linked Git worktrees (falls back to `git_dir` itself).
+fn resolve_common_dir(git_dir: &Path) -> PathBuf {
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(raw) = fs::read_to_string(&commondir_file) {
+        let rel = raw.trim();
+        if !rel.is_empty() {
+            let p = PathBuf::from(rel);
+            return if p.is_absolute() {
+                p
+            } else {
+                git_dir.join(p)
+            };
+        }
+    }
+    git_dir.to_path_buf()
+}
+
+/// Strips inline `#`/`;` comments outside double quotes and returns the `[section]` header text.
+fn parse_git_config_section(line: &str) -> Option<&str> {
+    if !line.starts_with('[') {
+        return None;
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes {
+            if ch == ']' {
+                return Some(line[1..idx].trim());
+            }
+            if ch == '#' || ch == ';' {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn split_section_header(inner: &str) -> (&str, Option<&str>) {
+    if let Some(ws) = inner.find(|c: char| c.is_ascii_whitespace()) {
+        let name = inner[..ws].trim();
+        let rest = inner[ws..].trim();
+        let sub = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        (name, sub)
+    } else {
+        (inner.trim(), None)
+    }
+}
+
 /// Pure-Rust zero-subprocess parser for `[remote "origin"] url = ...` from `.git/config`.
-/// Returns `None` if config contains `include`/`includeIf`/`url.*.insteadOf` so caller
-/// safely falls back to `git remote get-url origin`.
+/// Returns `None` if config contains `include`/`includeIf`/`url.*.insteadOf`/`config.worktree`
+/// so caller safely falls back to `git remote get-url origin`.
 fn read_origin_url_fast(repo: &Path) -> Option<Option<String>> {
     let git_dir = resolve_git_dir(repo)?;
-    let cfg_text = fs::read_to_string(git_dir.join("config")).ok()?;
+    if git_dir.join("config.worktree").exists() {
+        return None;
+    }
+    let common_dir = resolve_common_dir(&git_dir);
+    let cfg_text = fs::read_to_string(common_dir.join("config")).ok()?;
 
     let mut in_origin = false;
     let mut found_url: Option<String> = None;
@@ -250,24 +322,37 @@ fn read_origin_url_fast(repo: &Path) -> Option<Option<String>> {
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = line[1..line.len() - 1].trim();
-            let low = inner.to_ascii_lowercase();
-            if low.starts_with("include") || low.starts_with("url ") || low.starts_with("url\t") {
+        if let Some(inner) = parse_git_config_section(line) {
+            let (sec_name, sub_name) = split_section_header(inner);
+            if sec_name.eq_ignore_ascii_case("include")
+                || sec_name.eq_ignore_ascii_case("includeif")
+                || sec_name.eq_ignore_ascii_case("url")
+            {
                 return None;
             }
-            in_origin = inner
-                .strip_prefix("remote")
-                .or_else(|| inner.strip_prefix("REMOTE"))
-                .map(|rest| rest.trim() == "\"origin\"")
-                .unwrap_or(false);
+            in_origin = sec_name.eq_ignore_ascii_case("remote") && sub_name == Some("origin");
             continue;
         }
-        if in_origin {
+        if in_origin && found_url.is_none() {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("url") {
                     let val = unescape_git_config_val(v);
                     if !val.is_empty() {
+                        // Bail out to `git` if URL looks like a global `insteadOf` alias (no `://`, `@`, or local path)
+                        let looks_resolved = val.contains("://")
+                            || val.contains('@')
+                            || val.starts_with('/')
+                            || val.starts_with("./")
+                            || val.starts_with("../")
+                            || val.starts_with(".\\")
+                            || val.starts_with("..\\")
+                            || val.starts_with("\\\\")
+                            || (val.len() >= 2
+                                && val.as_bytes()[1] == b':'
+                                && val.as_bytes()[0].is_ascii_alphabetic());
+                        if !looks_resolved {
+                            return None;
+                        }
                         found_url = Some(val);
                     }
                 }
@@ -308,65 +393,96 @@ fn is_hex_oid(s: &str) -> bool {
 }
 
 /// Pure-Rust zero-subprocess lookup for remote/full ref SHAs via loose refs and `packed-refs`.
+/// Follows symbolic loose refs safely (bounded depth) and never falls back to stale `packed-refs`
+/// when a loose ref file exists.
 pub fn resolve_ref_sha_fast(repo: &Path, ref_name: &str) -> Option<String> {
     let git_dir = resolve_git_dir(repo)?;
-    let full_ref = if ref_name.starts_with("refs/") {
+    let common_dir = resolve_common_dir(&git_dir);
+    let mut full_ref = if ref_name.starts_with("refs/") {
         ref_name.to_string()
     } else {
         format!("refs/remotes/{ref_name}")
     };
 
-    let loose = git_dir.join(&full_ref);
-    if let Ok(raw) = fs::read_to_string(&loose) {
-        let trimmed = raw.trim();
-        if is_hex_oid(trimmed) {
-            return Some(trimmed.to_string());
-        }
-    }
-
-    if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
-        for line in packed.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
-                continue;
+    for _ in 0..8 {
+        let loose_wt = git_dir.join(&full_ref);
+        let loose_common = common_dir.join(&full_ref);
+        let loose_raw = fs::read_to_string(&loose_wt).or_else(|_| fs::read_to_string(&loose_common));
+        if let Ok(raw) = loose_raw {
+            let trimmed = raw.trim();
+            if is_hex_oid(trimmed) {
+                return Some(trimmed.to_string());
             }
-            if let Some((oid, name)) = trimmed.split_once(' ') {
-                if name.trim() == full_ref && is_hex_oid(oid) {
-                    return Some(oid.to_string());
+            if let Some(target) = trimmed.strip_prefix("ref:") {
+                let target = target.trim();
+                if target.starts_with("refs/") {
+                    full_ref = target.to_string();
+                    continue;
+                }
+            }
+            return None;
+        }
+
+        if let Ok(packed) = fs::read_to_string(common_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                    continue;
+                }
+                if let Some((oid, name)) = trimmed.split_once(' ') {
+                    if name.trim() == full_ref && is_hex_oid(oid) {
+                        return Some(oid.to_string());
+                    }
                 }
             }
         }
+        return None;
     }
 
     None
 }
 
-/// Zero-subprocess pure-Rust fast-path check for clean tracking branches where `HEAD == upstream`.
+/// Zero-subprocess pure-Rust fast-path check for tracking branches where `HEAD == upstream`
+/// (note: skips working-tree dirty check for speed when `HEAD == upstream`).
 /// Reads `.git/HEAD`, `.git/config` `[branch "<name>"]`, and loose/`packed-refs` in <0.1ms!
-/// Returns `Some((branch, head_sha, upstream_ref))` ONLY when `HEAD` is on a branch whose
-/// configured upstream ref resolves to the exact same commit SHA (`UpToDate`).
 pub fn try_fast_uptodate_check(repo: &Path) -> Option<(String, String, String)> {
     let git_dir = resolve_git_dir(repo)?;
+    if git_dir.join("config.worktree").exists() {
+        return None;
+    }
+    let common_dir = resolve_common_dir(&git_dir);
     let head_raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head_line = head_raw.lines().next()?.trim();
     let head_ref = head_line.strip_prefix("ref:")?.trim();
     let branch = head_ref.strip_prefix("refs/heads/")?.to_string();
     let head_sha = resolve_ref_sha_fast(repo, head_ref)?;
 
-    let cfg_text = fs::read_to_string(git_dir.join("config")).ok()?;
-    let target_section = format!("branch \"{branch}\"");
+    let cfg_text = fs::read_to_string(common_dir.join("config")).ok()?;
     let mut in_branch = false;
+    let mut cur_remote: Option<String> = None;
     let mut remote_name: Option<String> = None;
     let mut merge_ref: Option<String> = None;
+    let mut custom_fetch_remotes: HashSet<String> = HashSet::new();
 
     for raw_line in cfg_text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = line[1..line.len() - 1].trim();
-            in_branch = inner == target_section;
+        if let Some(inner) = parse_git_config_section(line) {
+            let (sec_name, sub_name) = split_section_header(inner);
+            if sec_name.eq_ignore_ascii_case("include")
+                || sec_name.eq_ignore_ascii_case("includeif")
+            {
+                return None;
+            }
+            in_branch = sec_name.eq_ignore_ascii_case("branch")
+                && sub_name.map(|s| s == branch).unwrap_or(false);
+            cur_remote = if sec_name.eq_ignore_ascii_case("remote") {
+                sub_name.map(|s| s.to_string())
+            } else {
+                None
+            };
             continue;
         }
         if in_branch {
@@ -378,10 +494,23 @@ pub fn try_fast_uptodate_check(repo: &Path) -> Option<(String, String, String)> 
                     merge_ref = Some(unescape_git_config_val(v));
                 }
             }
+        } else if let Some(ref rem) = cur_remote {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("fetch") {
+                    let val = unescape_git_config_val(v);
+                    let expected = format!("+refs/heads/*:refs/remotes/{rem}/*");
+                    if val != expected {
+                        custom_fetch_remotes.insert(rem.clone());
+                    }
+                }
+            }
         }
     }
 
     let remote = remote_name?;
+    if custom_fetch_remotes.contains(&remote) {
+        return None;
+    }
     let merge = merge_ref?;
     let remote_branch = merge.strip_prefix("refs/heads/")?;
     let upstream_ref = format!("{remote}/{remote_branch}");
@@ -443,6 +572,36 @@ pub fn status_v2_branch(repo: &Path) -> Result<RepoStatusFast> {
     Ok(st)
 }
 
+fn strip_single_dot_git(s: &str) -> &str {
+    if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+fn normalize_display_path(p: &Path) -> PathBuf {
+    let abs = p.canonicalize().unwrap_or_else(|_| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        }
+    });
+    // Strip Windows verbatim `\\?\` prefix for cleaner user-facing paths & git compatibility
+    #[cfg(windows)]
+    if let Some(s) = abs.to_str() {
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if !stripped.starts_with("UNC\\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    abs
+}
+
 pub fn parse_remote_url(raw: &str) -> RemoteInfo {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
@@ -451,15 +610,24 @@ pub fn parse_remote_url(raw: &str) -> RemoteInfo {
         || trimmed.starts_with('/')
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
         || (trimmed.len() >= 2
             && trimmed.as_bytes()[1] == b':'
             && trimmed.as_bytes()[0].is_ascii_alphabetic())
         || trimmed.starts_with("\\\\");
 
     if is_local {
-        let repo = Path::new(trimmed)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string());
+        let stripped = trimmed
+            .trim_end_matches(['/', '\\'])
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed);
+        let repo = stripped
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .map(|s| strip_single_dot_git(s).to_string())
+            .filter(|s| !s.is_empty() && s != "." && s != "..");
         return RemoteInfo {
             raw_url: trimmed.to_string(),
             host: None,
@@ -469,12 +637,28 @@ pub fn parse_remote_url(raw: &str) -> RemoteInfo {
         };
     }
 
+    // Reject option-like strings from shorthand normalization
+    if trimmed.starts_with('-') {
+        return RemoteInfo {
+            raw_url: trimmed.to_string(),
+            host: None,
+            owner: None,
+            repo: None,
+            is_local: false,
+        };
+    }
+
     // GitHub shorthand owner/repo (from `gh repo clone owner/repo`)
-    if !trimmed.contains("://") && !trimmed.contains('@') && !trimmed.contains(':') {
-        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.len() == 2 {
+    if !trimmed.contains("://")
+        && !trimmed.contains('@')
+        && !trimmed.contains(':')
+        && !trimmed.contains('\\')
+    {
+        let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 && parts[0] != "." && parts[0] != ".." {
             let owner = parts[0].to_lowercase();
-            let repo = parts[1].trim_end_matches(".git").to_string();
+            let repo = strip_single_dot_git(parts[1]).to_string();
             return RemoteInfo {
                 raw_url: format!("https://github.com/{owner}/{repo}.git"),
                 host: Some("github.com".into()),
@@ -485,13 +669,20 @@ pub fn parse_remote_url(raw: &str) -> RemoteInfo {
         }
     }
 
-    // SCP-like SSH: git@github.com:owner/repo.git
-    if let Some(at_pos) = trimmed.find('@') {
-        if !trimmed.contains("://") {
-            let after_at = &trimmed[at_pos + 1..];
-            if let Some(colon) = after_at.find(':') {
-                let host = after_at[..colon].to_lowercase();
-                let path = after_at[colon + 1..].trim_start_matches('/');
+    // SCP-like SSH: `git@github.com:owner/repo.git` or user-less `github.com:owner/repo.git`
+    if !trimmed.contains("://") {
+        let after_user = match trimmed.find('@') {
+            Some(at) if !trimmed[..at].contains('/') && !trimmed[..at].contains(':') => {
+                &trimmed[at + 1..]
+            }
+            _ => trimmed,
+        };
+        if let Some(colon) = after_user.find(':') {
+            let host_part = &after_user[..colon];
+            // Exclude single-letter Windows drive prefixes
+            if host_part.len() >= 2 && !host_part.contains('/') && !host_part.contains('\\') {
+                let host = host_part.to_lowercase();
+                let path = after_user[colon + 1..].trim_start_matches('/');
                 let (owner, repo) = split_owner_repo(path);
                 return RemoteInfo {
                     raw_url: trimmed.to_string(),
@@ -507,22 +698,31 @@ pub fn parse_remote_url(raw: &str) -> RemoteInfo {
     // Standard URL: https://github.com/owner/repo.git
     if let Some(scheme_end) = trimmed.find("://") {
         let rest = &trimmed[scheme_end + 3..];
-        let rest = match rest.find('@') {
-            Some(at) if !rest[..at].contains('/') => &rest[at + 1..],
-            _ => rest,
+        let slash = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..slash];
+        let host_port = match authority.rfind('@') {
+            Some(at) => &authority[at + 1..],
+            None => authority,
         };
-        if let Some(slash) = rest.find('/') {
-            let host_port = &rest[..slash];
-            let host = host_port
+        let host = if host_port.starts_with('[') {
+            host_port
+                .find(']')
+                .map(|end| &host_port[1..end])
+                .unwrap_or(host_port)
+                .to_lowercase()
+        } else {
+            host_port
                 .split(':')
                 .next()
                 .unwrap_or(host_port)
-                .to_lowercase();
+                .to_lowercase()
+        };
+        if slash < rest.len() {
             let path = rest[slash + 1..].trim_start_matches('/');
             let (owner, repo) = split_owner_repo(path);
             return RemoteInfo {
                 raw_url: trimmed.to_string(),
-                host: Some(host),
+                host: if host.is_empty() { None } else { Some(host) },
                 owner,
                 repo,
                 is_local: false,
@@ -540,14 +740,16 @@ pub fn parse_remote_url(raw: &str) -> RemoteInfo {
 }
 
 fn split_owner_repo(path: &str) -> (Option<String>, Option<String>) {
-    let clean = path.trim_end_matches('/').trim_end_matches(".git");
+    let without_qf = path.split(['?', '#']).next().unwrap_or(path);
+    let clean = strip_single_dot_git(without_qf.trim_end_matches(['/', '\\']));
     let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() >= 2 {
-        let repo = parts.last().unwrap().to_string();
-        let owner = parts[parts.len() - 2].to_lowercase();
+        let repo = strip_single_dot_git(parts.last().unwrap()).to_string();
+        // Preserve full subgroup namespace (`group/sub`) so GitLab subgroups cannot spoof `own_owners`
+        let owner = parts[..parts.len() - 1].join("/").to_lowercase();
         (Some(owner), Some(repo))
     } else if parts.len() == 1 {
-        (None, Some(parts[0].to_string()))
+        (None, Some(strip_single_dot_git(parts[0]).to_string()))
     } else {
         (None, None)
     }
@@ -598,13 +800,9 @@ pub fn discover_repos(roots: &[PathBuf], cfg: &Config, include_all: bool) -> Vec
                 continue;
             }
             let path = entry.path();
-            if entry.depth() > 0 {
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if should_skip_dir_name(name) {
-                        iter.skip_current_dir();
-                        continue;
-                    }
-                }
+            if entry.depth() > 0 && path.file_name().and_then(|s| s.to_str()) == Some(".git") {
+                iter.skip_current_dir();
+                continue;
             }
 
             if path.join(".git").exists() {
@@ -615,24 +813,35 @@ pub fn discover_repos(roots: &[PathBuf], cfg: &Config, include_all: bool) -> Vec
                     continue;
                 }
 
-                let name = path
+                let abs_path = normalize_display_path(path);
+                let name = abs_path
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.display().to_string());
+                    .unwrap_or_else(|| abs_path.display().to_string());
 
-                let remote = get_origin_url(path).map(|u| parse_remote_url(&u));
+                let remote = get_origin_url(&abs_path).map(|u| parse_remote_url(&u));
                 let disposition =
-                    classify_repo(&name, path, remote.as_ref(), cfg, &own_set, include_all);
+                    classify_repo(&name, &abs_path, remote.as_ref(), cfg, &own_set, include_all);
 
                 found.insert(
                     canon,
                     DiscoveredRepo {
                         name,
-                        path: path.to_path_buf(),
+                        path: abs_path,
                         remote,
                         disposition,
                     },
                 );
+                continue;
+            }
+
+            if entry.depth() > 0 {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if should_skip_dir_name(name) {
+                        iter.skip_current_dir();
+                        continue;
+                    }
+                }
             }
         }
     }
@@ -644,9 +853,9 @@ pub fn discover_repos(roots: &[PathBuf], cfg: &Config, include_all: bool) -> Vec
 
 fn matches_pattern(name: &str, path: &Path, patterns: &[String]) -> bool {
     let name_low = name.to_lowercase();
-    let path_low = path.to_string_lossy().to_lowercase();
+    let path_low = path.to_string_lossy().replace('\\', "/").to_lowercase();
     patterns.iter().any(|pat| {
-        let p = pat.trim().to_lowercase();
+        let p = pat.trim().replace('\\', "/").to_lowercase();
         !p.is_empty() && (name_low == p || path_low.contains(&p))
     })
 }
@@ -669,7 +878,7 @@ fn classify_repo(
         return RepoDisposition::SkippedNoRemote;
     };
 
-    if !explicitly_included {
+    if !explicitly_included && rem.host.as_deref() == Some("github.com") {
         if let Some(owner) = &rem.owner {
             if own_set.contains(owner) {
                 return RepoDisposition::SkippedOwn(owner.clone());
@@ -722,9 +931,18 @@ pub fn clone_no_checkout_filtered(
     is_local: bool,
     blob_limit: Option<&str>,
 ) -> Result<()> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('-') {
+        return Err(anyhow!(
+            "refusing invalid clone URL `{url}` (empty or starts with '-')"
+        ));
+    }
     let dest_str = dest_dir
         .to_str()
         .ok_or_else(|| anyhow!("non-UTF-8 quarantine path"))?;
+    if dest_str.starts_with('-') {
+        return Err(anyhow!("refusing option-like quarantine path `{dest_str}`"));
+    }
 
     if let (Some(limit), false) = (blob_limit, is_local) {
         let filter_arg = format!("--filter=blob:limit={limit}");
@@ -738,6 +956,7 @@ pub fn clone_no_checkout_filtered(
                 "--no-recurse-submodules",
                 &filter_arg,
                 "--quiet",
+                "--",
                 url,
                 dest_str,
             ],
@@ -759,6 +978,7 @@ pub fn clone_no_checkout_filtered(
             "--no-tags",
             "--no-recurse-submodules",
             "--quiet",
+            "--",
             url,
             dest_str,
         ],
@@ -779,6 +999,19 @@ pub fn promote_quarantine_to_dest(
     dest: &Path,
     remote_url: &str,
 ) -> Result<()> {
+    let remote_url = remote_url.trim();
+    if remote_url.is_empty() || remote_url.starts_with('-') {
+        return Err(anyhow!("refusing invalid remote URL `{remote_url}`"));
+    }
+    let dest_str_check = dest
+        .to_str()
+        .ok_or_else(|| anyhow!("non-UTF-8 destination path"))?;
+    if dest_str_check.trim().is_empty() || dest_str_check.trim().starts_with('-') {
+        return Err(anyhow!(
+            "refusing invalid destination path `{dest_str_check}`"
+        ));
+    }
+
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -789,17 +1022,15 @@ pub fn promote_quarantine_to_dest(
         let src_str = quarantine_dir
             .to_str()
             .ok_or_else(|| anyhow!("non-UTF-8 quarantine path"))?;
-        let dest_str = dest
-            .to_str()
-            .ok_or_else(|| anyhow!("non-UTF-8 destination path"))?;
         let out = run_git_global(
             &[
                 "clone",
                 "--no-checkout",
                 "--no-hardlinks",
                 "--quiet",
+                "--",
                 src_str,
-                dest_str,
+                dest_str_check,
             ],
             true,
         )?;
@@ -807,7 +1038,11 @@ pub fn promote_quarantine_to_dest(
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(anyhow!("local promotion clone failed: {stderr}"));
         }
-        run_git_stdout(dest, &["remote", "set-url", "origin", remote_url], true)?;
+        run_git_stdout(
+            dest,
+            &["remote", "set-url", "--", "origin", remote_url],
+            true,
+        )?;
     }
 
     checkout_head(dest)?;
@@ -1118,7 +1353,7 @@ pub fn check_ancestry(repo: &Path, head: &str, upstream: &str) -> Result<(Ancest
 }
 
 pub fn is_dirty(repo: &Path) -> bool {
-    match run_git(repo, &["status", "--porcelain"], true) {
+    match run_git(repo, &["status", "--porcelain", "--untracked-files=no"], true) {
         Ok(out) if out.status.success() => !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
         _ => false,
     }
@@ -1126,23 +1361,14 @@ pub fn is_dirty(repo: &Path) -> bool {
 
 pub fn incoming_commits(repo: &Path, head: &str, upstream: &str) -> Result<Vec<CommitInfo>> {
     let range = format!("{head}..{upstream}");
-    // `--format=raw` avoids spawning `gpg.exe` per signed commit (100x+ faster on signed repos!)
+    // Include merge commits so fresh/unsigned/unknown-author merges cannot hide behind older PR commits,
+    // and keep signature stats symmetric with `historical_authors_and_sig_stats`.
     let out = run_git_stdout(
         repo,
-        &["log", "--no-merges", "--max-count=200", "--format=raw", &range],
+        &["log", "--max-count=200", "--format=raw", &range],
         true,
     )?;
-
-    let mut commits = parse_raw_commits(&out);
-    if commits.is_empty() {
-        let out_all = run_git_stdout(
-            repo,
-            &["log", "--max-count=200", "--format=raw", &range],
-            true,
-        )?;
-        commits = parse_raw_commits(&out_all);
-    }
-    Ok(commits)
+    Ok(parse_raw_commits(&out))
 }
 
 /// Parses `git log --format=raw` output into `CommitInfo` records without ever spawning `gpg`.
@@ -1276,6 +1502,15 @@ pub fn historical_authors_and_sig_stats(
         }
     }
 
+    // Shallow clones (e.g. `--depth 1` created by `frisk clone`) lack sufficient author history;
+    // avoid flagging every subsequent maintainer commit as FIRST_TIME_AUTHOR.
+    let is_shallow = resolve_git_dir(repo)
+        .map(|gd| resolve_common_dir(&gd).join("shallow").exists())
+        .unwrap_or(false);
+    if is_shallow && commit_idx < 4 {
+        emails.clear();
+    }
+
     (emails, (signed_recent, total_recent))
 }
 
@@ -1289,17 +1524,22 @@ pub fn recent_signature_stats(repo: &Path, head: &str) -> (usize, usize) {
 
 pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<ChangedFile>> {
     let range = format!("{head}..{upstream}");
-    // `--raw` gives exact file modes (`120000` symlink, `160000` gitlink submodule) in the same single call!
-    let out = run_git_stdout(repo, &["diff", "--raw", "--no-renames", &range], true)?;
+    // `--raw -z` gives exact file modes (`120000` symlink, `160000` gitlink submodule) and
+    // NUL-delimited filenames so spaces/tabs/non-ASCII paths never break parsing.
+    let out = run_git(repo, &["diff", "--raw", "--no-renames", "-z", &range], true)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(anyhow!("git diff --raw failed: {stderr}"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split('\0');
     let mut files = Vec::new();
-    for line in out.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    while let Some(meta) = parts.next() {
+        if meta.is_empty() {
             continue;
         }
-        // Format: `:<old_mode> <new_mode> <old_oid> <new_oid> <status>\t<path>`
-        let Some((meta, paths_part)) = trimmed.split_once('\t') else {
-            continue;
+        let Some(path) = parts.next() else {
+            break;
         };
         let meta_parts: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
         if meta_parts.len() < 5 {
@@ -1307,19 +1547,17 @@ pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<Chan
         }
         let new_mode = meta_parts[1];
         let status = meta_parts[4].to_string();
-        let mut p_iter = paths_part.splitn(2, '\t');
-        let path = p_iter.next().unwrap_or("").trim().to_string();
-        let extra = p_iter.next().map(|s| s.trim().to_string());
-        if !path.is_empty() {
-            let (final_path, old_path) = if let Some(new_p) = extra {
-                (new_p, Some(path))
-            } else {
-                (path, None)
-            };
+        let old_path = if status.starts_with('R') || status.starts_with('C') {
+            parts.next().map(|new_p| (new_p.to_string(), Some(path.to_string())))
+        } else {
+            None
+        };
+        let (final_path, old_p) = old_path.unwrap_or_else(|| (path.to_string(), None));
+        if !final_path.is_empty() {
             files.push(ChangedFile {
                 status,
                 path: final_path,
-                old_path,
+                old_path: old_p,
                 new_mode: if new_mode == "000000" {
                     None
                 } else {
@@ -1539,11 +1777,14 @@ pub fn git_show_bytes(repo: &Path, rev: &str, file_path: &str) -> Result<Vec<u8>
     Ok(out.stdout)
 }
 
-pub fn safe_ff_merge(repo: &Path, upstream_ref: &str) -> Result<()> {
+pub fn safe_ff_merge(repo: &Path, target_ref_or_sha: &str) -> Result<()> {
+    if target_ref_or_sha.trim().is_empty() || target_ref_or_sha.trim().starts_with('-') {
+        return Err(anyhow!("refusing invalid merge target `{target_ref_or_sha}`"));
+    }
     if is_dirty(repo) {
         return Err(anyhow!("working tree is dirty; refusing to pull"));
     }
-    run_git_stdout(repo, &["merge", "--ff-only", upstream_ref], true)?;
+    run_git_stdout(repo, &["merge", "--ff-only", target_ref_or_sha], true)?;
     Ok(())
 }
 
@@ -1553,6 +1794,9 @@ pub fn safe_reset_hard(
     expected_head: Option<&str>,
     force: bool,
 ) -> Result<()> {
+    if target_sha.trim().is_empty() || target_sha.trim().starts_with('-') {
+        return Err(anyhow!("refusing invalid reset SHA `{target_sha}`"));
+    }
     if !force {
         if is_dirty(repo) {
             return Err(anyhow!(
@@ -1562,10 +1806,10 @@ pub fn safe_reset_hard(
         if let Some(exp) = expected_head {
             let cur = rev_parse(repo, "HEAD")?;
             if cur != exp {
+                let cur_s: String = cur.chars().take(8).collect();
+                let exp_s: String = exp.chars().take(8).collect();
                 return Err(anyhow!(
-                    "HEAD ({}) does not match ledger after_sha ({}); pass --force to undo anyway",
-                    &cur[..cur.len().min(8)],
-                    &exp[..exp.len().min(8)]
+                    "HEAD ({cur_s}) does not match ledger after_sha ({exp_s}); pass --force to undo anyway"
                 ));
             }
         }
@@ -1613,5 +1857,62 @@ committer Bob <bob@oss.org> 1770003600 -0500
         assert_eq!(commits[1].sha, "2222222222222222222222222222222222222222");
         assert_eq!(commits[1].sig_status, "N");
         assert_eq!(commits[1].subject, "fix: unsigned patch");
+    }
+
+    #[test]
+    fn parses_remote_urls_across_os_schemes_ipv6_subgroups_and_rejects_flags() {
+        // Windows relative paths & preserving `.js` in repo name
+        let win_rel = parse_remote_url(r".\vendor\three.js.git");
+        assert!(win_rel.is_local);
+        assert_eq!(win_rel.repo.as_deref(), Some("three.js"));
+
+        // Leading `-` rejected
+        let flag = parse_remote_url("--upload-pack=evil");
+        assert!(!flag.is_local);
+        assert!(flag.host.is_none());
+        assert!(flag.repo.is_none());
+
+        // User-less SCP `host:owner/repo.git`
+        let scp = parse_remote_url("git.example.com:org/tool.git");
+        assert_eq!(scp.host.as_deref(), Some("git.example.com"));
+        assert_eq!(scp.owner.as_deref(), Some("org"));
+        assert_eq!(scp.repo.as_deref(), Some("tool"));
+
+        // IPv6 + port SSH URL
+        let ipv6 = parse_remote_url("ssh://git@[::1]:2222/team/pkg.git");
+        assert_eq!(ipv6.host.as_deref(), Some("::1"));
+        assert_eq!(ipv6.owner.as_deref(), Some("team"));
+        assert_eq!(ipv6.repo.as_deref(), Some("pkg"));
+
+        // Multiple `@` in credentials + query/fragment stripping
+        let cred = parse_remote_url("https://user:p@ss@github.com/rust-lang/rust.git?ref=main#top");
+        assert_eq!(cred.host.as_deref(), Some("github.com"));
+        assert_eq!(cred.owner.as_deref(), Some("rust-lang"));
+        assert_eq!(cred.repo.as_deref(), Some("rust"));
+
+        // GitLab nested subgroup preserves full namespace
+        let gl = parse_remote_url("https://gitlab.com/group/sub/project.git");
+        assert_eq!(gl.host.as_deref(), Some("gitlab.com"));
+        assert_eq!(gl.owner.as_deref(), Some("group/sub"));
+        assert_eq!(gl.repo.as_deref(), Some("project"));
+    }
+
+    #[test]
+    fn own_owners_auto_skip_only_applies_to_github_host() {
+        let cfg = Config {
+            own_owners: vec!["alice".into()],
+            ..Config::default()
+        };
+        let own_set: HashSet<String> = ["alice".into()].into_iter().collect();
+        let gh = parse_remote_url("https://github.com/alice/my-game.git");
+        let gl = parse_remote_url("https://gitlab.com/alice/other-tool.git");
+        assert_eq!(
+            classify_repo("my-game", Path::new("/w/my-game"), Some(&gh), &cfg, &own_set, false),
+            RepoDisposition::SkippedOwn("alice".into())
+        );
+        assert_eq!(
+            classify_repo("other-tool", Path::new("/w/other-tool"), Some(&gl), &cfg, &own_set, false),
+            RepoDisposition::Tracked
+        );
     }
 }

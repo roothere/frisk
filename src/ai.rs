@@ -1,6 +1,6 @@
 use crate::config::AiConfig;
 use crate::git;
-use crate::scanner::RepoReport;
+use crate::scanner::{self, RepoReport};
 use anyhow::{anyhow, Context, Result};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -70,6 +70,7 @@ pub fn explain_report(report: &RepoReport, cfg: &AiConfig) -> Result<String> {
     let diff_excerpt = match (&report.head_sha, &report.upstream_sha) {
         (Some(h), Some(u)) if !target_files.is_empty() => {
             git::raw_diff_for_files(Path::new(&report.path), h, u, &target_files, 14_000)
+                .map(|d| scanner::sanitize_multiline_for_agent(&d, 14_000))
                 .unwrap_or_else(|e| format!("[diff unavailable: {e}]"))
         }
         _ => "[no diff available]".to_string(),
@@ -80,11 +81,20 @@ pub fn explain_report(report: &RepoReport, cfg: &AiConfig) -> Result<String> {
         .iter()
         .map(|f| {
             let loc = match (&f.file, f.line) {
-                (Some(file), Some(line)) => format!(" ({file}:{line})"),
-                (Some(file), None) => format!(" ({file})"),
+                (Some(file), Some(line)) => {
+                    format!(" ({}:{line})", scanner::sanitize_for_agent(file, 100))
+                }
+                (Some(file), None) => format!(" ({})", scanner::sanitize_for_agent(file, 100)),
                 _ => String::new(),
             };
-            format!("- [{:?}] {}{}: {} — {}", f.severity, f.code, loc, f.title, f.detail)
+            format!(
+                "- [{:?}] {}{}: {} — {}",
+                f.severity,
+                f.code,
+                loc,
+                scanner::sanitize_for_agent(&f.title, 140),
+                scanner::sanitize_for_agent(&f.detail, 180)
+            )
         })
         .collect();
 
@@ -95,10 +105,10 @@ pub fn explain_report(report: &RepoReport, cfg: &AiConfig) -> Result<String> {
         .map(|c| {
             format!(
                 "- {} {} <{}>: {}",
-                &c.sha[..c.sha.len().min(8)],
-                c.author_name,
-                c.author_email,
-                c.subject
+                scanner::short_sha(&c.sha, 8),
+                scanner::sanitize_for_agent(&c.author_name, 40),
+                scanner::sanitize_for_agent(&c.author_email, 60),
+                scanner::sanitize_for_agent(&c.subject, 120)
             )
         })
         .collect();

@@ -8,8 +8,10 @@ use chrono::Utc;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+
+const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2025-11-25",
@@ -24,10 +26,38 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
 pub fn run_stdio_server(cfg: &Config) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = stdout.lock();
+    let mut buf = Vec::with_capacity(4096);
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
+    loop {
+        buf.clear();
+        let n = reader
+            .by_ref()
+            .take((MAX_RPC_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_RPC_LINE_BYTES {
+            // Drain remainder of oversized line
+            if !buf.ends_with(b"\n") {
+                let mut sink = Vec::new();
+                let _ = reader.read_until(b'\n', &mut sink);
+            }
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "invalid request: JSON-RPC message exceeds 2 MiB limit"
+                }
+            });
+            writeln!(out, "{err}")?;
+            out.flush()?;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -49,10 +79,45 @@ pub fn run_stdio_server(cfg: &Config) -> Result<()> {
             }
         };
 
+        if !req.is_object() {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "invalid request: expected JSON object"
+                }
+            });
+            writeln!(out, "{err}")?;
+            out.flush()?;
+            continue;
+        }
+
         // Notifications have no `id` and require no response
         let Some(id) = req.get("id").cloned() else {
             continue;
         };
+
+        // Ignore incoming JSON-RPC responses (no `method`, has `result` or `error`)
+        if req.get("method").is_none()
+            && (req.get("result").is_some() || req.get("error").is_some())
+        {
+            continue;
+        }
+
+        if !matches!(id, Value::String(_) | Value::Number(_)) {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "invalid request: `id` must be a string or number"
+                }
+            });
+            writeln!(out, "{err}")?;
+            out.flush()?;
+            continue;
+        }
 
         let is_valid_jsonrpc = req.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0");
         let method_opt = req.get("method").and_then(|m| m.as_str());
@@ -67,8 +132,18 @@ pub fn run_stdio_server(cfg: &Config) -> Result<()> {
             })
         } else {
             let method = method_opt.unwrap();
-            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-            handle_rpc(id, method, params, cfg)
+            match req.get("params") {
+                None | Some(Value::Null) => handle_rpc(id, method, json!({}), cfg),
+                Some(p) if p.is_object() => handle_rpc(id, method, p.clone(), cfg),
+                Some(_) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "invalid params: expected JSON object"
+                    }
+                }),
+            }
         };
         writeln!(out, "{resp}")?;
         out.flush()?;
@@ -111,7 +186,17 @@ pub fn handle_rpc(id: Value, method: &str, params: Value, cfg: &Config) -> Value
             }
         }),
         "tools/call" => {
-            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+            if !params.is_object() {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "invalid params: expected JSON object"
+                    }
+                });
+            }
+            let Some(name) = params.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
                 return json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -121,7 +206,20 @@ pub fn handle_rpc(id: Value, method: &str, params: Value, cfg: &Config) -> Value
                     }
                 });
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": "invalid params: `arguments` must be a JSON object"
+                        }
+                    });
+                }
+            };
             match dispatch_tool(name, &args, cfg) {
                 Ok((payload, is_error)) => json!({
                     "jsonrpc": "2.0",
@@ -341,9 +439,9 @@ fn group_findings_compact(findings: &[Finding]) -> Vec<Value> {
 
 fn compact_clone_report(r: &CloneAuditReport) -> Value {
     json!({
-        "url": r.url,
-        "owner": r.owner,
-        "repo": r.repo,
+        "url": scanner::sanitize_for_agent(&r.url, 240),
+        "owner": r.owner.as_deref().map(|s| scanner::sanitize_for_agent(s, 100)),
+        "repo": r.repo.as_deref().map(|s| scanner::sanitize_for_agent(s, 100)),
         "head_sha": r.head_sha,
         "risk": r.risk,
         "total_files": r.total_files,
@@ -355,16 +453,20 @@ fn compact_clone_report(r: &CloneAuditReport) -> Value {
         "github_meta": r.github_meta,
         "findings_count": r.findings.len(),
         "findings_grouped": group_findings_compact(&r.findings),
-        "deps_present": r.deps_present,
+        "deps_present": r
+            .deps_present
+            .iter()
+            .map(|s| scanner::sanitize_for_agent(s, 120))
+            .collect::<Vec<_>>(),
         "duration_ms": r.duration_ms,
     })
 }
 
 fn compact_repo_report(r: &RepoReport) -> Value {
     json!({
-        "name": r.name,
-        "path": r.path,
-        "branch": r.branch,
+        "name": scanner::sanitize_for_agent(&r.name, 120),
+        "path": scanner::sanitize_for_agent(&r.path, 240),
+        "branch": r.branch.as_deref().map(|s| scanner::sanitize_for_agent(s, 120)),
         "risk": r.risk,
         "ancestry": r.ancestry,
         "dirty": r.dirty,
@@ -373,25 +475,192 @@ fn compact_repo_report(r: &RepoReport) -> Value {
         "behind": r.behind,
         "commits_count": r.commits.len(),
         "changed_files_count": r.changed_files.len(),
-        "deps_changed": r.deps_changed,
+        "deps_changed": r
+            .deps_changed
+            .iter()
+            .map(|s| scanner::sanitize_for_agent(s, 120))
+            .collect::<Vec<_>>(),
         "findings_count": r.findings.len(),
         "findings_grouped": group_findings_compact(&r.findings),
-        "error": r.error,
+        "error": r.error.as_deref().map(|s| scanner::sanitize_for_agent(s, 240)),
     })
+}
+
+fn sanitize_findings_vec(findings: &[Finding]) -> Vec<Finding> {
+    findings
+        .iter()
+        .map(|f| Finding {
+            severity: f.severity,
+            layer: f.layer.clone(),
+            code: f.code.clone(),
+            title: scanner::sanitize_for_agent(&f.title, 200),
+            detail: scanner::sanitize_for_agent(&f.detail, 400),
+            file: f.file.as_deref().map(|s| scanner::sanitize_for_agent(s, 200)),
+            line: f.line,
+            snippet: f
+                .snippet
+                .as_deref()
+                .map(|s| scanner::sanitize_for_agent(s, 240)),
+        })
+        .collect()
+}
+
+fn sanitize_commit_info(c: &git::CommitInfo) -> git::CommitInfo {
+    git::CommitInfo {
+        sha: c.sha.clone(),
+        author_name: scanner::sanitize_for_agent(&c.author_name, 100),
+        author_email: scanner::sanitize_for_agent(&c.author_email, 120),
+        timestamp: c.timestamp,
+        sig_status: c.sig_status.clone(),
+        subject: scanner::sanitize_for_agent(&c.subject, 200),
+    }
+}
+
+fn sanitize_clone_report(r: &CloneAuditReport) -> CloneAuditReport {
+    let mut out = r.clone();
+    out.url = scanner::sanitize_for_agent(&r.url, 240);
+    out.normalized_url = scanner::sanitize_for_agent(&r.normalized_url, 240);
+    out.owner = r.owner.as_deref().map(|s| scanner::sanitize_for_agent(s, 100));
+    out.repo = r.repo.as_deref().map(|s| scanner::sanitize_for_agent(s, 100));
+    out.head_commit = r.head_commit.as_ref().map(sanitize_commit_info);
+    out.findings = sanitize_findings_vec(&r.findings);
+    out.deps_present = r
+        .deps_present
+        .iter()
+        .map(|s| scanner::sanitize_for_agent(s, 120))
+        .collect();
+    out
+}
+
+fn sanitize_repo_report(r: &RepoReport) -> RepoReport {
+    let mut out = r.clone();
+    out.name = scanner::sanitize_for_agent(&r.name, 120);
+    out.path = scanner::sanitize_for_agent(&r.path, 240);
+    out.remote = r.remote.as_deref().map(|s| scanner::sanitize_for_agent(s, 240));
+    out.owner = r.owner.as_deref().map(|s| scanner::sanitize_for_agent(s, 100));
+    out.branch = r.branch.as_deref().map(|s| scanner::sanitize_for_agent(s, 120));
+    out.upstream_ref = r
+        .upstream_ref
+        .as_deref()
+        .map(|s| scanner::sanitize_for_agent(s, 120));
+    out.commits = r.commits.iter().map(sanitize_commit_info).collect();
+    out.changed_files = r
+        .changed_files
+        .iter()
+        .map(|cf| git::ChangedFile {
+            status: cf.status.clone(),
+            path: scanner::sanitize_for_agent(&cf.path, 200),
+            old_path: cf
+                .old_path
+                .as_deref()
+                .map(|s| scanner::sanitize_for_agent(s, 200)),
+            new_mode: cf.new_mode.clone(),
+        })
+        .collect();
+    out.findings = sanitize_findings_vec(&r.findings);
+    out.deps_changed = r
+        .deps_changed
+        .iter()
+        .map(|s| scanner::sanitize_for_agent(s, 120))
+        .collect();
+    out.error = r.error.as_deref().map(|s| scanner::sanitize_for_agent(s, 240));
+    out
+}
+
+fn opt_bool(args: &Value, key: &str, default: bool) -> std::result::Result<bool, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(DispatchErr::InvalidParams(format!(
+            "invalid `{key}`: expected boolean"
+        ))),
+    }
+}
+
+fn opt_u64(args: &Value, key: &str, default: u64) -> std::result::Result<u64, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| DispatchErr::InvalidParams(format!("invalid `{key}`: expected non-negative integer"))),
+    }
+}
+
+fn req_nonempty_str<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, DispatchErr> {
+    let raw = args
+        .get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| DispatchErr::InvalidParams(format!("missing or non-string `{key}`")))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DispatchErr::InvalidParams(format!(
+            "invalid `{key}`: must not be empty"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn opt_nonempty_str<'a>(
+    args: &'a Value,
+    key: &str,
+) -> std::result::Result<Option<&'a str>, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(DispatchErr::InvalidParams(format!(
+                    "invalid `{key}`: must not be empty"
+                )))
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(_) => Err(DispatchErr::InvalidParams(format!(
+            "invalid `{key}`: expected string"
+        ))),
+    }
+}
+
+fn opt_nonempty_str_vec(
+    args: &Value,
+    key: &str,
+) -> std::result::Result<Vec<String>, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    DispatchErr::InvalidParams(format!("invalid `{key}`: every item must be a string"))
+                })?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(DispatchErr::InvalidParams(format!(
+                        "invalid `{key}`: entries must not be empty"
+                    )));
+                }
+                out.push(trimmed.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(DispatchErr::InvalidParams(format!(
+            "invalid `{key}`: expected array of strings"
+        ))),
+    }
 }
 
 fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<(Value, bool), DispatchErr> {
     match name {
         "frisk_audit_repo" => {
-            let url = args
-                .get("url")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| DispatchErr::InvalidParams("missing required `url`".into()))?;
-            let check_meta = args
-                .get("check_github_meta")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(cfg.check_github_meta);
-            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+            let url = req_nonempty_str(args, "url")?;
+            if url.starts_with('-') {
+                return Err(DispatchErr::InvalidParams(
+                    "invalid `url`: must not start with `-`".into(),
+                ));
+            }
+            let check_meta = opt_bool(args, "check_github_meta", cfg.check_github_meta)?;
+            let full = opt_bool(args, "full", false)?;
             let report = clone_audit::audit_url(
                 url,
                 &CloneAuditOptions {
@@ -401,7 +670,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 },
             )?;
             let out = if full {
-                serde_json::to_value(&report)?
+                serde_json::to_value(sanitize_clone_report(&report))?
             } else {
                 compact_clone_report(&report)
             };
@@ -410,23 +679,21 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
         }
 
         "frisk_clone" => {
-            let url = args
-                .get("url")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| DispatchErr::InvalidParams("missing required `url`".into()))?;
-            let dest = args
-                .get("dest")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| DispatchErr::InvalidParams("missing required `dest`".into()))?;
-            let allow_yellow = args
-                .get("allow_yellow")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let check_meta = args
-                .get("check_github_meta")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(cfg.check_github_meta);
-            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+            let url = req_nonempty_str(args, "url")?;
+            let dest = req_nonempty_str(args, "dest")?;
+            if url.starts_with('-') {
+                return Err(DispatchErr::InvalidParams(
+                    "invalid `url`: must not start with `-`".into(),
+                ));
+            }
+            if dest.starts_with('-') {
+                return Err(DispatchErr::InvalidParams(
+                    "invalid `dest`: must not start with `-`".into(),
+                ));
+            }
+            let allow_yellow = opt_bool(args, "allow_yellow", false)?;
+            let check_meta = opt_bool(args, "check_github_meta", cfg.check_github_meta)?;
+            let full = opt_bool(args, "full", false)?;
             let (report, cloned) = clone_audit::safe_clone(
                 url,
                 Path::new(dest),
@@ -439,14 +706,14 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 false, // MCP never bypasses RED automatically
             )?;
             let rep_val = if full {
-                serde_json::to_value(&report)?
+                serde_json::to_value(sanitize_clone_report(&report))?
             } else {
                 compact_clone_report(&report)
             };
             Ok((
                 json!({
                     "cloned": cloned,
-                    "dest": dest,
+                    "dest": scanner::sanitize_for_agent(dest, 240),
                     "report": rep_val
                 }),
                 !cloned,
@@ -454,40 +721,21 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
         }
 
         "frisk_check_fleet" => {
-            let roots: Vec<PathBuf> = args
-                .get("roots")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(PathBuf::from))
-                        .collect()
-                })
-                .filter(|v: &Vec<PathBuf>| !v.is_empty())
-                .unwrap_or_else(|| {
-                    if !cfg.roots.is_empty() {
-                        cfg.roots.clone()
-                    } else {
-                        vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))]
-                    }
-                });
-            let repo_filter: Vec<String> = args
-                .get("repos")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let no_fetch = args
-                .get("no_fetch")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let cooldown = args
-                .get("cooldown_hours")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(cfg.cooldown_hours);
-            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+            let roots_raw = opt_nonempty_str_vec(args, "roots")?;
+            let roots: Vec<PathBuf> = if !roots_raw.is_empty() {
+                roots_raw.into_iter().map(PathBuf::from).collect()
+            } else if !cfg.roots.is_empty() {
+                cfg.roots.clone()
+            } else {
+                vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))]
+            };
+            let repo_filter: Vec<String> = opt_nonempty_str_vec(args, "repos")?
+                .into_iter()
+                .map(|s| s.to_lowercase())
+                .collect();
+            let no_fetch = opt_bool(args, "no_fetch", false)?;
+            let cooldown = opt_u64(args, "cooldown_hours", cfg.cooldown_hours)?;
+            let full = opt_bool(args, "full", false)?;
 
             let tracked: Vec<_> = git::discover_repos(&roots, cfg, false)
                 .into_iter()
@@ -511,7 +759,9 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 .collect();
 
             if full {
-                return Ok((serde_json::to_value(&reports)?, false));
+                let sanitized: Vec<RepoReport> =
+                    reports.iter().map(sanitize_repo_report).collect();
+                return Ok((serde_json::to_value(&sanitized)?, false));
             }
             let red = reports.iter().filter(|r| r.risk == RiskLevel::Red).count();
             let yellow = reports.iter().filter(|r| r.risk == RiskLevel::Yellow).count();
@@ -534,20 +784,10 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
         }
 
         "frisk_inspect" => {
-            let query = args
-                .get("repo")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| DispatchErr::InvalidParams("missing required `repo`".into()))?
-                .to_lowercase();
-            let no_fetch = args
-                .get("no_fetch")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let include_diff = args
-                .get("include_diff")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+            let query = req_nonempty_str(args, "repo")?.to_lowercase();
+            let no_fetch = opt_bool(args, "no_fetch", true)?;
+            let include_diff = opt_bool(args, "include_diff", false)?;
+            let full = opt_bool(args, "full", false)?;
 
             let roots = if !cfg.roots.is_empty() {
                 cfg.roots.clone()
@@ -555,10 +795,34 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))]
             };
             let discovered = git::discover_repos(&roots, cfg, false);
-            let target = discovered
-                .into_iter()
-                .find(|r| r.name.to_lowercase() == query || r.name.to_lowercase().contains(&query))
-                .ok_or_else(|| anyhow::anyhow!("repository matching `{query}` not found"))?;
+            let target = if let Some(exact) = discovered
+                .iter()
+                .find(|r| r.name.to_lowercase() == query)
+            {
+                exact.clone()
+            } else {
+                let matches: Vec<_> = discovered
+                    .into_iter()
+                    .filter(|r| r.name.to_lowercase().contains(&query))
+                    .collect();
+                match matches.len() {
+                    0 => {
+                        return Err(DispatchErr::Execution(anyhow::anyhow!(
+                            "repository matching `{query}` not found"
+                        )));
+                    }
+                    1 => matches.into_iter().next().unwrap(),
+                    _ => {
+                        let names: Vec<String> = matches
+                            .iter()
+                            .map(|r| scanner::sanitize_for_agent(&r.name, 60))
+                            .collect();
+                        return Err(DispatchErr::Execution(anyhow::anyhow!(
+                            "ambiguous repository `{query}`: matches {names:?}"
+                        )));
+                    }
+                }
+            };
 
             let report = scanner::scan_repo(
                 &target,
@@ -579,7 +843,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                     if !files.is_empty() {
                         git::raw_diff_for_files(Path::new(&report.path), h, u, &files, 8_000)
                             .ok()
-                            .map(|d| scanner::sanitize_for_agent(&d, 8_000))
+                            .map(|d| scanner::sanitize_multiline_for_agent(&d, 8_000))
                     } else {
                         None
                     }
@@ -591,7 +855,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
             };
 
             let rep_val = if full {
-                serde_json::to_value(&report)?
+                serde_json::to_value(sanitize_repo_report(&report))?
             } else {
                 compact_repo_report(&report)
             };
@@ -605,23 +869,12 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
         }
 
         "frisk_pull_green" => {
-            let filter: Vec<String> = args
-                .get("repos")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let allow_yellow = args
-                .get("allow_yellow")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let dry_run = args
-                .get("dry_run")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let filter: Vec<String> = opt_nonempty_str_vec(args, "repos")?
+                .into_iter()
+                .map(|s| s.to_lowercase())
+                .collect();
+            let allow_yellow = opt_bool(args, "allow_yellow", false)?;
+            let dry_run = opt_bool(args, "dry_run", false)?;
 
             let roots = if !cfg.roots.is_empty() {
                 cfg.roots.clone()
@@ -635,7 +888,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                     filter.is_empty()
                         || filter
                             .iter()
-                            .any(|f| r.name.to_lowercase().contains(f))
+                            .any(|f| r.name.to_lowercase() == *f || r.name.to_lowercase().contains(f))
                 })
                 .collect();
 
@@ -650,7 +903,9 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 .collect();
 
             let mut results = Vec::new();
+            let mut any_failed = false;
             for r in reports {
+                let safe_name = scanner::sanitize_for_agent(&r.name, 120);
                 if r.risk == RiskLevel::UpToDate {
                     continue;
                 }
@@ -658,7 +913,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                     || (r.risk == RiskLevel::Yellow && allow_yellow && !filter.is_empty());
                 if !allowed || r.dirty {
                     results.push(json!({
-                        "repo": r.name,
+                        "repo": safe_name,
                         "status": if r.dirty { "skipped_dirty" } else { "blocked" },
                         "risk": r.risk
                     }));
@@ -671,41 +926,79 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 };
                 if dry_run {
                     results.push(json!({
-                        "repo": r.name,
+                        "repo": safe_name,
                         "status": "dry_run",
                         "before_sha": before,
                         "after_sha": after
                     }));
                     continue;
                 }
-                git::safe_ff_merge(Path::new(&r.path), up_ref)?;
-                ledger::append_entry(&LedgerEntry {
-                    timestamp: Utc::now(),
-                    action: LedgerAction::Pull,
-                    repo_name: r.name.clone(),
-                    repo_path: r.path.clone(),
-                    branch: r.branch.clone(),
-                    upstream_ref: Some(up_ref.clone()),
-                    before_sha: before.clone(),
-                    after_sha: after.clone(),
-                    risk: format!("{:?}", r.risk).to_lowercase(),
-                })?;
-                results.push(json!({
-                    "repo": r.name,
-                    "status": "pulled",
-                    "before_sha": before,
-                    "after_sha": after,
-                    "deps_changed": r.deps_changed
-                }));
+                // Merge the exact audited `after` SHA (not mutable `up_ref`) to eliminate TOCTOU!
+                match git::safe_ff_merge(Path::new(&r.path), after) {
+                    Ok(()) => {
+                        if let Err(e) = ledger::append_entry(&LedgerEntry {
+                            timestamp: Utc::now(),
+                            action: LedgerAction::Pull,
+                            repo_name: r.name.clone(),
+                            repo_path: r.path.clone(),
+                            branch: r.branch.clone(),
+                            upstream_ref: Some(up_ref.clone()),
+                            before_sha: before.clone(),
+                            after_sha: after.clone(),
+                            risk: format!("{:?}", r.risk).to_lowercase(),
+                        }) {
+                            any_failed = true;
+                            results.push(json!({
+                                "repo": safe_name,
+                                "status": "pulled_ledger_error",
+                                "before_sha": before,
+                                "after_sha": after,
+                                "error": scanner::sanitize_for_agent(&e.to_string(), 200)
+                            }));
+                            continue;
+                        }
+                        results.push(json!({
+                            "repo": safe_name,
+                            "status": "pulled",
+                            "before_sha": before,
+                            "after_sha": after,
+                            "deps_changed": r
+                                .deps_changed
+                                .iter()
+                                .map(|s| scanner::sanitize_for_agent(s, 120))
+                                .collect::<Vec<_>>()
+                        }));
+                    }
+                    Err(e) => {
+                        any_failed = true;
+                        results.push(json!({
+                            "repo": safe_name,
+                            "status": "failed",
+                            "error": scanner::sanitize_for_agent(&e.to_string(), 200)
+                        }));
+                    }
+                }
             }
-            Ok((json!({ "results": results }), false))
+            Ok((json!({ "results": results }), any_failed))
         }
 
         "frisk_undo" => {
-            let repo = args.get("repo").and_then(|v| v.as_str());
+            let repo = opt_nonempty_str(args, "repo")?;
             let entries = ledger::read_entries()?;
             let target = ledger::find_undo_candidate(&entries, repo)
                 .ok_or_else(|| anyhow::anyhow!("no eligible pull entry found in ledger to undo"))?;
+            if let Some(ref expected_branch) = target.branch {
+                if let Some(cur_branch) = git::current_branch(Path::new(&target.repo_path)) {
+                    if &cur_branch != expected_branch {
+                        return Err(DispatchErr::Execution(anyhow::anyhow!(
+                            "branch mismatch on `{}`: currently on `{}`, pull was recorded on `{}`",
+                            target.repo_name,
+                            cur_branch,
+                            expected_branch
+                        )));
+                    }
+                }
+            }
             git::safe_reset_hard(
                 Path::new(&target.repo_path),
                 &target.before_sha,
@@ -725,7 +1018,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
             })?;
             Ok((
                 json!({
-                    "undone": target.repo_name,
+                    "undone": scanner::sanitize_for_agent(&target.repo_name, 120),
                     "rolled_back_from": target.after_sha,
                     "restored_sha": target.before_sha
                 }),
@@ -733,6 +1026,6 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
             ))
         }
 
-        _ => Err(DispatchErr::Execution(anyhow::anyhow!("unknown tool: {name}"))),
+        _ => Err(DispatchErr::InvalidParams(format!("unknown tool: {name}"))),
     }
 }

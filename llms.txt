@@ -38,7 +38,7 @@ frisk undo <repo>
 
 ## CLI Exit Codes
 - `0`: `GREEN` / `UP_TO_DATE` / cloned cleanly
-- `2`: `YELLOW` warning (cooldown, fresh repo, agent config, partial scan, OSV CVE)
+- `2`: `YELLOW` warning (cooldown, fresh repo, agent config, partial scan, local MCP/devcontainer)
 - `3`: `RED` critical finding / malware indicator / force-push / blocked checkout
 
 ## Built-in Stdio MCP Server (`frisk mcp`)

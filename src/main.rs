@@ -205,7 +205,7 @@ enum Commands {
         /// Repository name to roll back (omit when using --last)
         repo: Option<String>,
         /// Roll back the single most recent pull in the ledger
-        #[arg(long)]
+        #[arg(long, conflicts_with = "repo")]
         last: bool,
         /// Force hard reset even if working tree is dirty or HEAD moved
         #[arg(long)]
@@ -256,15 +256,18 @@ fn try_fast_hook_prefilter() -> FastHookCheck {
             }
         }
     }
+    if expect_harness_val {
+        return FastHookCheck::NotHookSubcmd;
+    }
 
-    let mut raw = String::new();
-    if io::stdin().read_to_string(&mut raw).is_err() {
+    let mut raw_bytes = Vec::new();
+    if io::stdin().read_to_end(&mut raw_bytes).is_err() {
+        return FastHookCheck::NotHookSubcmd;
+    }
+    if !hook::raw_payload_may_need_inspection(&raw_bytes) {
         return FastHookCheck::FastPass;
     }
-    if !hook::raw_payload_may_need_inspection(raw.as_bytes()) {
-        return FastHookCheck::FastPass;
-    }
-    FastHookCheck::InspectWithStdin(raw)
+    FastHookCheck::InspectWithStdin(String::from_utf8_lossy(&raw_bytes).into_owned())
 }
 
 fn main() -> ExitCode {
@@ -285,13 +288,100 @@ fn main() -> ExitCode {
 
 fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
     let cli = Cli::parse();
-    let (mut cfg, cfg_path, cfg_exists) = config::load_config(cli.config.as_deref())?;
+
+    // Commands that must work even if an existing `config.toml` is malformed or absent
+    match &cli.command {
+        Commands::InstallHooks {
+            claude,
+            gemini,
+            cursor,
+            all_agents,
+            strict,
+            dry_run,
+        } => {
+            let none_selected = !claude && !gemini && !cursor;
+            let do_claude = *all_agents || *claude || none_selected;
+            let do_gemini = *all_agents || *gemini;
+            let do_cursor = *all_agents || *cursor;
+            let logs = hook::install_agent_hooks(
+                do_claude, do_gemini, do_cursor, *strict, *dry_run,
+            )?;
+            for line in logs {
+                println!("{line}");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Commands::Demo { offline: _ } => return run_offline_demo(),
+        Commands::Init { force, cooldown } => {
+            let cfg_path = match cli.config.as_deref() {
+                Some(p) => p.to_path_buf(),
+                None => config::config_path()?,
+            };
+            if cfg_path.exists() && !force {
+                return Err(anyhow!(
+                    "config already exists at {} (pass --force to overwrite)",
+                    cfg_path.display()
+                ));
+            }
+            let cwd = std::env::current_dir()?;
+            let roots: Vec<PathBuf> = if !cli.roots.is_empty() {
+                cli.roots
+                    .iter()
+                    .map(|p| {
+                        let abs = if p.is_absolute() {
+                            p.clone()
+                        } else {
+                            cwd.join(p)
+                        };
+                        let canon = abs.canonicalize().unwrap_or(abs);
+                        #[cfg(windows)]
+                        if let Some(s) = canon.to_str() {
+                            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                                if !stripped.starts_with("UNC\\") {
+                                    return PathBuf::from(stripped);
+                                }
+                            }
+                        }
+                        canon
+                    })
+                    .collect()
+            } else {
+                vec![cwd]
+            };
+            let own_owners = config::detect_own_owners();
+            let new_cfg = config::Config {
+                roots,
+                own_owners: own_owners.clone(),
+                cooldown_hours: *cooldown,
+                ..config::Config::default()
+            };
+            config::save_config(&new_cfg, &cfg_path)?;
+            println!(
+                "{} {}",
+                "Initialized config:".green().bold(),
+                cfg_path.display()
+            );
+            println!("  roots:      {:?}", new_cfg.roots);
+            println!(
+                "  own_owners: {:?} (auto-skipped unless in `include`)",
+                own_owners
+            );
+            println!("  cooldown:   {}h", new_cfg.cooldown_hours);
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+
+    let (mut cfg, _cfg_path, _cfg_exists) = config::load_config(cli.config.as_deref())?;
 
     if !cli.roots.is_empty() {
         cfg.roots = cli.roots.clone();
     }
 
     match cli.command {
+        Commands::InstallHooks { .. } | Commands::Demo { .. } | Commands::Init { .. } => {
+            unreachable!()
+        }
         Commands::Hook {
             strict,
             no_github_meta,
@@ -326,27 +416,6 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             }
         }
 
-        Commands::InstallHooks {
-            claude,
-            gemini,
-            cursor,
-            all_agents,
-            strict,
-            dry_run,
-        } => {
-            let none_selected = !claude && !gemini && !cursor;
-            let do_claude = all_agents || claude || none_selected;
-            let do_gemini = all_agents || gemini;
-            let do_cursor = all_agents || cursor;
-            let logs = hook::install_agent_hooks(do_claude, do_gemini, do_cursor, strict, dry_run)?;
-            for line in logs {
-                println!("{line}");
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-
-        Commands::Demo { offline: _ } => run_offline_demo(),
-
         Commands::Mcp => {
             mcp::run_stdio_server(&cfg)?;
             Ok(ExitCode::SUCCESS)
@@ -362,6 +431,12 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             external,
             json,
         } => {
+            let url_trim = url.trim();
+            if url_trim.is_empty() || url_trim.starts_with('-') {
+                return Err(anyhow!(
+                    "refusing invalid remote URL `{url}` (empty or starts with `-`)"
+                ));
+            }
             let opts = CloneAuditOptions {
                 check_github_meta: !no_github_meta && cfg.check_github_meta,
                 run_external: external || cfg.external_scanners,
@@ -369,7 +444,7 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             };
 
             if audit_only {
-                let report = clone_audit::audit_url(&url, &opts)?;
+                let report = clone_audit::audit_url(url_trim, &opts)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
@@ -379,16 +454,35 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             }
 
             let target = match dest {
-                Some(p) => p,
+                Some(p) => {
+                    let s = p.to_string_lossy();
+                    if s.trim().is_empty() || s.trim().starts_with('-') {
+                        return Err(anyhow!(
+                            "refusing invalid destination path `{}`",
+                            p.display()
+                        ));
+                    }
+                    p
+                }
                 None => {
-                    let rem = git::parse_remote_url(&url);
-                    let name = rem.repo.unwrap_or_else(|| "repo".into());
-                    std::env::current_dir()?.join(name)
+                    let rem = git::parse_remote_url(url_trim);
+                    let raw_name = rem.repo.unwrap_or_else(|| "repo".into());
+                    let safe_name = if raw_name.is_empty()
+                        || raw_name == "."
+                        || raw_name == ".."
+                        || raw_name.starts_with('-')
+                        || raw_name.contains(['/', '\\', ':', '\0'])
+                    {
+                        "repo".to_string()
+                    } else {
+                        raw_name
+                    };
+                    std::env::current_dir()?.join(safe_name)
                 }
             };
 
             let (report, cloned) =
-                clone_audit::safe_clone(&url, &target, &opts, allow_yellow, force)?;
+                clone_audit::safe_clone(url_trim, &target, &opts, allow_yellow, force)?;
 
             if json {
                 println!(
@@ -424,40 +518,6 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             }
         }
 
-        Commands::Init { force, cooldown } => {
-            if cfg_exists && !force {
-                return Err(anyhow!(
-                    "config already exists at {} (pass --force to overwrite)",
-                    cfg_path.display()
-                ));
-            }
-            let roots = if !cfg.roots.is_empty() {
-                cfg.roots.clone()
-            } else {
-                vec![std::env::current_dir()?]
-            };
-            let own_owners = config::detect_own_owners();
-            let new_cfg = config::Config {
-                roots,
-                own_owners: own_owners.clone(),
-                cooldown_hours: cooldown,
-                ..config::Config::default()
-            };
-            config::save_config(&new_cfg, &cfg_path)?;
-            println!(
-                "{} {}",
-                "Initialized config:".green().bold(),
-                cfg_path.display()
-            );
-            println!("  roots:      {:?}", new_cfg.roots);
-            println!(
-                "  own_owners: {:?} (auto-skipped unless in `include`)",
-                own_owners
-            );
-            println!("  cooldown:   {}h", new_cfg.cooldown_hours);
-            Ok(ExitCode::SUCCESS)
-        }
-
         Commands::Scan { json } => {
             let roots = resolve_roots(&cfg)?;
             let repos = git::discover_repos(&roots, &cfg, cli.all);
@@ -477,9 +537,17 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             json,
             repos: filter,
         } => {
+            validate_repo_filters(&filter)?;
             let roots = resolve_roots(&cfg)?;
             let tracked = select_tracked_repos(&roots, &cfg, cli.all, &filter);
             if tracked.is_empty() {
+                if !filter.is_empty() {
+                    return Err(anyhow!(
+                        "no tracked repository matched filter {:?} in {:?}",
+                        filter,
+                        roots
+                    ));
+                }
                 if json {
                     println!("[]");
                 } else {
@@ -588,8 +656,16 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
                     "specify `--green` to pull all GREEN repos, or pass explicit repository name(s)"
                 ));
             }
+            validate_repo_filters(&filter)?;
             let roots = resolve_roots(&cfg)?;
             let tracked = select_tracked_repos(&roots, &cfg, cli.all, &filter);
+            if tracked.is_empty() && !filter.is_empty() {
+                return Err(anyhow!(
+                    "no tracked repository matched filter {:?} in {:?}",
+                    filter,
+                    roots
+                ));
+            }
             let opts = ScanOptions {
                 fetch: !no_fetch,
                 cooldown_hours: cooldown.unwrap_or(cfg.cooldown_hours),
@@ -656,16 +732,17 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
                     println!(
                         "{} {} ({:?}): {} -> {} ({} commits)",
                         "DRY-RUN".cyan().bold(),
-                        r.name,
+                        scanner::sanitize_for_agent(&r.name, 80),
                         r.risk,
-                        &before_sha[..before_sha.len().min(7)],
-                        &after_sha[..after_sha.len().min(7)],
+                        scanner::short_sha(before_sha, 7),
+                        scanner::short_sha(after_sha, 7),
                         r.behind
                     );
                     continue;
                 }
 
-                match git::safe_ff_merge(Path::new(&r.path), up_ref) {
+                // Merge the exact audited `after_sha` (never mutable `up_ref`) to eliminate TOCTOU!
+                match git::safe_ff_merge(Path::new(&r.path), after_sha) {
                     Ok(()) => {
                         let entry = LedgerEntry {
                             timestamp: Utc::now(),
@@ -682,9 +759,9 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
                         println!(
                             "{} {} ({} -> {}, {} commits)",
                             "PULLED".green().bold(),
-                            r.name.bold(),
-                            &before_sha[..before_sha.len().min(7)],
-                            &after_sha[..after_sha.len().min(7)],
+                            scanner::sanitize_for_agent(&r.name, 80).bold(),
+                            scanner::short_sha(before_sha, 7),
+                            scanner::short_sha(after_sha, 7),
                             r.behind
                         );
                         if !r.deps_changed.is_empty() {
@@ -723,10 +800,30 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             if !last && repo.is_none() {
                 return Err(anyhow!("specify `<repo>` or `--last`"));
             }
+            if let Some(ref r) = repo {
+                if r.trim().is_empty() {
+                    return Err(anyhow!("repository name must not be empty"));
+                }
+            }
             let entries = ledger::read_entries()?;
             let target =
                 ledger::find_undo_candidate(&entries, if last { None } else { repo.as_deref() })
                     .ok_or_else(|| anyhow!("no eligible pull entry found in ledger to undo"))?;
+
+            if !force {
+                if let Some(ref expected_branch) = target.branch {
+                    if let Some(cur_branch) = git::current_branch(Path::new(&target.repo_path)) {
+                        if &cur_branch != expected_branch {
+                            return Err(anyhow!(
+                                "branch mismatch on `{}`: currently on `{}`, pull was on `{}` (pass --force to override)",
+                                target.repo_name,
+                                cur_branch,
+                                expected_branch
+                            ));
+                        }
+                    }
+                }
+            }
 
             git::safe_reset_hard(
                 Path::new(&target.repo_path),
@@ -751,9 +848,9 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             println!(
                 "{} {} rolled back {} -> {}",
                 "UNDONE".yellow().bold(),
-                target.repo_name.bold(),
-                &target.after_sha[..target.after_sha.len().min(7)],
-                &target.before_sha[..target.before_sha.len().min(7)]
+                scanner::sanitize_for_agent(&target.repo_name, 80).bold(),
+                scanner::short_sha(&target.after_sha, 7),
+                scanner::short_sha(&target.before_sha, 7)
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -788,11 +885,23 @@ fn run_offline_demo() -> Result<ExitCode> {
     fs::create_dir_all(&hostile_repo)?;
 
     let init_and_commit = |dir: &Path, msg: &str| -> Result<()> {
+        let null_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let run = |args: &[&str]| -> Result<()> {
             let out = std::process::Command::new("git")
                 .arg("-C")
                 .arg(dir)
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .arg("-c")
+                .arg("tag.gpgsign=false")
+                .arg("-c")
+                .arg(format!("core.hooksPath={null_hooks}"))
+                .arg("-c")
+                .arg("user.name=demo")
+                .arg("-c")
+                .arg("user.email=demo@example.invalid")
                 .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_AUTHOR_NAME", "demo")
                 .env("GIT_AUTHOR_EMAIL", "demo@example.invalid")
                 .env("GIT_COMMITTER_NAME", "demo")
@@ -809,7 +918,7 @@ fn run_offline_demo() -> Result<ExitCode> {
         };
         run(&["init", "--initial-branch=main"])?;
         run(&["add", "."])?;
-        run(&["commit", "-m", msg])?;
+        run(&["commit", "--no-verify", "-m", msg])?;
         Ok(())
     };
 
@@ -886,6 +995,13 @@ fn resolve_roots(cfg: &config::Config) -> Result<Vec<PathBuf>> {
         return Ok(cfg.roots.clone());
     }
     Ok(vec![std::env::current_dir()?])
+}
+
+fn validate_repo_filters(filter: &[String]) -> Result<()> {
+    if filter.iter().any(|s| s.trim().is_empty()) {
+        return Err(anyhow!("repository filter entries must not be empty"));
+    }
+    Ok(())
 }
 
 fn select_tracked_repos(

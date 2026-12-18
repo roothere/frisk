@@ -98,7 +98,13 @@ pub fn safe_clone(
     allow_yellow: bool,
     force: bool,
 ) -> Result<(CloneAuditReport, bool)> {
-    if dest.exists() {
+    let dest_s = dest.to_string_lossy();
+    if dest_s.trim().is_empty() || dest_s.trim().starts_with('-') {
+        return Err(anyhow!(
+            "refusing invalid destination path `{dest_s}` (empty or starts with '-')"
+        ));
+    }
+    if dest.exists() || dest.symlink_metadata().is_ok() {
         return Err(anyhow!(
             "destination path {} already exists",
             dest.display()
@@ -286,13 +292,17 @@ fn audit_quarantined_repo(
         })
         .collect();
 
+    let mut ai_config_files: Vec<String> = Vec::new();
     for cf in &all_files {
         if cf.new_mode.as_deref() == Some("160000") {
             findings.push(Finding {
                 layer: "surface".into(),
                 code: "SUBMODULE_POINTER_CHANGED".into(),
                 severity: Severity::Yellow,
-                title: format!("Git submodule gitlink present in repo: {}", cf.path),
+                title: format!(
+                    "Git submodule gitlink present in repo: {}",
+                    scanner::sanitize_for_agent(&cf.path, 100)
+                ),
                 detail: "Submodule code lives in an external repository not audited here".into(),
                 file: Some(cf.path.clone()),
                 line: None,
@@ -307,7 +317,10 @@ fn audit_quarantined_repo(
                 layer: "surface".into(),
                 code: "DEV_AUTOEXEC_HOOK".into(),
                 severity: Severity::Red,
-                title: format!("Auto-execution dev hook present in repo: {}", cf.path),
+                title: format!(
+                    "Auto-execution dev hook present in repo: {}",
+                    scanner::sanitize_for_agent(&cf.path, 100)
+                ),
                 detail: "IDE/Git/direnv/.pth hook files can run commands automatically".into(),
                 file: Some(cf.path.clone()),
                 line: None,
@@ -318,37 +331,54 @@ fn audit_quarantined_repo(
                 layer: "surface".into(),
                 code: "GIT_HOOK_FILE".into(),
                 severity: Severity::Yellow,
-                title: format!("Git hook script present in repo: {}", cf.path),
+                title: format!(
+                    "Git hook script present in repo: {}",
+                    scanner::sanitize_for_agent(&cf.path, 100)
+                ),
                 detail: "Review hook script contents before committing in this repository".into(),
                 file: Some(cf.path.clone()),
                 line: None,
                 snippet: None,
             });
         } else if scanner::is_ai_instruction_file(&path_low, file_name) {
-            findings.push(Finding {
-                layer: "surface".into(),
-                code: "AI_AGENT_CONFIG_PRESENT".into(),
-                severity: Severity::Yellow,
-                title: format!("AI agent / skill / MCP config present: {}", cf.path),
-                detail: "Agent configs will be read by AI coding assistants — verify for prompt injection or hooks".into(),
-                file: Some(cf.path.clone()),
-                line: None,
-                snippet: None,
-            });
+            ai_config_files.push(cf.path.clone());
         }
 
-        if scanner::is_compiled_binary(&path_low) {
+        if scanner::is_native_compiled_binary(&path_low) {
             findings.push(Finding {
                 layer: "surface".into(),
                 code: "COMPILED_BINARY_IN_REPO".into(),
                 severity: Severity::Red,
-                title: format!("Compiled binary committed directly in repo: {}", cf.path),
+                title: format!(
+                    "Compiled binary committed directly in repo: {}",
+                    scanner::sanitize_for_agent(&cf.path, 100)
+                ),
                 detail: "Opaque executables inside source repositories are a primary dropper vector".into(),
                 file: Some(cf.path.clone()),
                 line: None,
                 snippet: None,
             });
+        } else if scanner::is_bytecode_or_wasm_binary(&path_low) {
+            findings.push(Finding {
+                layer: "surface".into(),
+                code: "BYTECODE_OR_WASM_IN_REPO".into(),
+                severity: Severity::Yellow,
+                title: format!(
+                    "Bytecode/WebAssembly artifact committed in repo: {}",
+                    scanner::sanitize_for_agent(&cf.path, 100)
+                ),
+                detail: "Committed `.wasm`/`.pyc`/`.jar` artifact warrants review".into(),
+                file: Some(cf.path.clone()),
+                line: None,
+                snippet: None,
+            });
         }
+    }
+    if !ai_config_files.is_empty() {
+        findings.push(scanner::make_grouped_ai_config_finding(
+            "AI_AGENT_CONFIG_PRESENT",
+            &ai_config_files,
+        ));
     }
 
     // 3. Prioritize text files with anti-padding rules:

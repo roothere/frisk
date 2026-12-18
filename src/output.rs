@@ -1,7 +1,7 @@
 use crate::clone_audit::CloneAuditReport;
 use crate::git::{DiscoveredRepo, RepoDisposition};
 use crate::ledger::{LedgerAction, LedgerEntry};
-use crate::scanner::{RepoReport, RiskLevel, Severity};
+use crate::scanner::{self, RepoReport, RiskLevel, Severity};
 use owo_colors::OwoColorize;
 
 pub fn print_scan_table(repos: &[DiscoveredRepo]) {
@@ -196,7 +196,11 @@ pub fn print_clone_audit(report: &CloneAuditReport) {
         RiskLevel::Red => "RED".red().bold().to_string(),
         RiskLevel::Error => "ERROR".magenta().bold().to_string(),
     };
-    println!("{}  [{}]", report.url.bold(), badge);
+    println!(
+        "{}  [{}]",
+        scanner::sanitize_for_agent(&report.url, 160).bold(),
+        badge
+    );
     println!(
         "  Scanned:  {}/{} text/config files, {} binary assets ({} tree entries) in {:.2}s",
         report.scanned_files,
@@ -228,14 +232,27 @@ pub fn print_clone_audit(report: &CloneAuditReport) {
                 Severity::Info => format!("[INF:{}]", f.code).dimmed().to_string(),
             };
             let loc = match (&f.file, f.line) {
-                (Some(file), Some(line)) => format!(" @ {file}:{line}"),
-                (Some(file), None) => format!(" @ {file}"),
+                (Some(file), Some(line)) => {
+                    format!(" @ {}:{line}", scanner::sanitize_for_agent(file, 120))
+                }
+                (Some(file), None) => format!(" @ {}", scanner::sanitize_for_agent(file, 120)),
                 _ => String::new(),
             };
-            println!("  {} {}{}", tag, f.title.bold(), loc.cyan());
-            println!("      {}", f.detail.dimmed());
+            println!(
+                "  {} {}{}",
+                tag,
+                scanner::sanitize_for_agent(&f.title, 180).bold(),
+                loc.cyan()
+            );
+            println!(
+                "      {}",
+                scanner::sanitize_for_agent(&f.detail, 220).dimmed()
+            );
             if let Some(snip) = &f.snippet {
-                println!("      > {}", snip.dimmed());
+                println!(
+                    "      > {}",
+                    scanner::sanitize_for_agent(snip, 160).dimmed()
+                );
             }
         }
     }
@@ -280,14 +297,27 @@ pub fn print_inspect(report: &RepoReport, diff_excerpt: Option<&str>) {
                 Severity::Info => format!("[INF:{}]", f.code).dimmed().to_string(),
             };
             let loc = match (&f.file, f.line) {
-                (Some(file), Some(line)) => format!(" @ {file}:{line}"),
-                (Some(file), None) => format!(" @ {file}"),
+                (Some(file), Some(line)) => {
+                    format!(" @ {}:{line}", scanner::sanitize_for_agent(file, 120))
+                }
+                (Some(file), None) => format!(" @ {}", scanner::sanitize_for_agent(file, 120)),
                 _ => String::new(),
             };
-            println!("  {} {}{}", tag, f.title.bold(), loc.cyan());
-            println!("      {}", f.detail.dimmed());
+            println!(
+                "  {} {}{}",
+                tag,
+                scanner::sanitize_for_agent(&f.title, 180).bold(),
+                loc.cyan()
+            );
+            println!(
+                "      {}",
+                scanner::sanitize_for_agent(&f.detail, 220).dimmed()
+            );
             if let Some(snip) = &f.snippet {
-                println!("      > {}", snip.dimmed());
+                println!(
+                    "      > {}",
+                    scanner::sanitize_for_agent(snip, 160).dimmed()
+                );
             }
         }
     } else {
@@ -299,9 +329,9 @@ pub fn print_inspect(report: &RepoReport, diff_excerpt: Option<&str>) {
         for c in report.commits.iter().take(15) {
             println!(
                 "  {}  {:<22}  {}",
-                (&c.sha[..c.sha.len().min(8)]).yellow(),
-                truncate(&c.author_name, 21).dimmed(),
-                c.subject
+                scanner::short_sha(&c.sha, 8).yellow(),
+                truncate(&scanner::sanitize_for_agent(&c.author_name, 40), 21).dimmed(),
+                scanner::sanitize_for_agent(&c.subject, 120)
             );
         }
         if report.commits.len() > 15 {
@@ -312,7 +342,11 @@ pub fn print_inspect(report: &RepoReport, diff_excerpt: Option<&str>) {
     if !report.changed_files.is_empty() {
         println!("\n{} ({}):", "Changed files".bold(), report.changed_files.len());
         for cf in report.changed_files.iter().take(25) {
-            println!("  {}  {}", cf.status.cyan(), cf.path);
+            println!(
+                "  {}  {}",
+                cf.status.cyan(),
+                scanner::sanitize_for_agent(&cf.path, 140)
+            );
         }
         if report.changed_files.len() > 25 {
             println!("  ... and {} more files", report.changed_files.len() - 25);
@@ -320,16 +354,21 @@ pub fn print_inspect(report: &RepoReport, diff_excerpt: Option<&str>) {
     }
 
     if !report.deps_changed.is_empty() {
+        let safe_deps: Vec<String> = report
+            .deps_changed
+            .iter()
+            .map(|d| scanner::sanitize_for_agent(d, 100))
+            .collect();
         println!(
             "\n{} {}",
             "Dependency manifests changed:".yellow().bold(),
-            report.deps_changed.join(", ")
+            safe_deps.join(", ")
         );
     }
 
     if let Some(diff) = diff_excerpt {
         println!("\n{}", "Flagged diff excerpt:".bold());
-        println!("{diff}");
+        println!("{}", scanner::sanitize_multiline_for_agent(diff, 16_000));
     }
 }
 
@@ -355,8 +394,8 @@ pub fn print_history(entries: &[LedgerEntry], limit: usize) {
         };
         let transition = format!(
             "{} -> {}",
-            &e.before_sha[..e.before_sha.len().min(7)],
-            &e.after_sha[..e.after_sha.len().min(7)]
+            scanner::short_sha(&e.before_sha, 7),
+            scanner::short_sha(&e.after_sha, 7)
         );
         println!(
             "{:<20} {} {:<22} {:<19} {}",
