@@ -5,7 +5,7 @@
 `dcg` stops AI coding agents from *destroying* your machine (`rm -rf`, `git reset --hard`).
 **`frisk` stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git pull`).**
 
-One single ~5 MB Rust binary. Zero runtime dependencies. Install it once as a **`PreToolUse` hook** and/or **stdio MCP server** — and never manually babysit `git clone` or `git pull` again.
+One single ~4.6 MB Rust binary. Zero runtime dependencies. Install it once as a **`PreToolUse` hook** and/or **stdio MCP server** — and never manually babysit `git clone` or `git pull` again.
 
 ---
 
@@ -57,7 +57,7 @@ Exposed MCP tools:
 | **2. Identity & History** | `FORCE_PUSH_OR_DIVERGED`, `FIRST_TIME_AUTHOR`, `SIGNATURE_DROP` | Checked against local Git commit history before merge |
 | **3. Dev & AI Attack Surface** | `.vscode/tasks.json`, `.claude/` / `.codex/` / `.agents/` hooks, `SKILL.md` / `AGENTS.md` / `CLAUDE.md`, `.mcp.json`, `.gitattributes` smudge filters, `.gitmodules`, workflows, compiled binaries | Attackers *must* touch an execution surface to auto-run code on open/install |
 | **4. Payload, Obfuscation & Snare Droppers** | **Off-screen whitespace-padded payloads** (`postcss.config.js` / `vite.config.ts`), **fake assets disguised as `.woff2`/`.png`/`.jpg`/`.ttf`** (magic-byte mismatch + script/PE/ELF check), **JS obfuscator (`_0x...`), hex/unicode escape cascades (`\xNN`), split-string evasion (`'child_'+'process'`), high-entropy eval/exec blobs**, `setup.py` / `build.rs` / bundler-config shell & network execution, Trojan Source BiDi (`U+202E`), **Unicode Tag prompt-injection smuggling (`U+E0000..U+E007F`)**, zero-width clusters, `package.json` `preinstall`/`postinstall`, `curl\|sh`, `irm\|iex`, `powershell -enc`, reverse shells, credential/browser harvesting, Discord/Telegram/OAST webhooks | Diff-only (`+` lines) on pulls = low noise; magic-byte & entropy checks beat string evasion |
-| **5. Private Rules & External Scanners** | Local private `~/.config/frisk/rules.toml` (invisible to public attackers) + pluggable `zizmor` (workflow injection) & `osv-scanner` (`MAL-*` OpenSSF Malicious Packages → `RED`, CVEs → `YELLOW`) pre-pull execution via `git show` + optional BYO-LLM `frisk explain`. Pair with [`safedep/pmg`](https://github.com/safedep/pmg) for `npm`/`pip`/`uv` install-time package guarding. | Combines private rules, threat-intel DBs, and semantic LLM review of obfuscated code |
+| **5. Private Rules & External Scanners** | Local private `~/.config/frisk/rules.toml` (invisible to public attackers) + built-in zero-disk OSV.dev batch API scanner (`MAL-*` OpenSSF Malicious Packages → `RED`, CVEs → `YELLOW`) across npm/pnpm/Cargo/PyPI/Go lockfiles + pluggable `zizmor` (workflow injection) & `osv-scanner` fallback extracted via `git cat-file --batch` + optional BYO-LLM `frisk explain`. Pair with [`safedep/pmg`](https://github.com/safedep/pmg) for `npm`/`pip`/`uv` install-time package guarding. | Combines private rules, threat-intel DBs, and semantic LLM review of obfuscated code |
 
 ---
 

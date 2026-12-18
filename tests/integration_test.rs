@@ -554,3 +554,50 @@ fn test_red_malware_corpus_obfuscation_and_build_scripts() {
         );
     }
 }
+
+#[test]
+fn test_fast_git_primitives_batch_cat_status_and_promotion() {
+    let fx = RepoFixture::new("fast-paths");
+
+    // 1. Verify zero-subprocess origin parser and status_v2_branch
+    let origin = git::get_origin_url(&fx.local_clone).unwrap();
+    assert!(!origin.is_empty());
+    let st = git::status_v2_branch(&fx.local_clone).unwrap();
+    assert_eq!(st.branch.as_deref(), Some("main"));
+    assert_eq!(st.ahead_behind, Some((0, 0)));
+    assert!(!st.dirty);
+    assert!(st.head_sha.is_some());
+
+    // 2. Verify cat_file_batch_each streams multiple blobs in one process accurately
+    fs::write(fx.upstream_work.join("a.txt"), "alpha payload\n").unwrap();
+    fs::write(fx.upstream_work.join("b.txt"), "beta payload\n").unwrap();
+    git_ok(&fx.upstream_work, &["add", "."], &[]);
+    git_ok(&fx.upstream_work, &["commit", "-m", "add a and b"], &[]);
+    git_ok(&fx.upstream_work, &["push", "origin", "main"], &[]);
+
+    let tree = git::ls_tree_head(&fx.upstream_work).unwrap();
+    assert!(tree.len() >= 3);
+    let oids: Vec<&str> = tree.iter().map(|e| e.oid.as_str()).collect();
+    let mut fetched = vec![Vec::new(); oids.len()];
+    git::cat_file_batch_each(&fx.upstream_work, &oids, 64 * 1024, |idx, bytes| {
+        fetched[idx] = bytes.to_vec();
+    })
+    .unwrap();
+    let a_idx = tree.iter().position(|e| e.path == "a.txt").unwrap();
+    let b_idx = tree.iter().position(|e| e.path == "b.txt").unwrap();
+    assert_eq!(fetched[a_idx], b"alpha payload\n");
+    assert_eq!(fetched[b_idx], b"beta payload\n");
+
+    // 3. Verify safe_clone promotes quarantine directly and keeps origin pointing to bare remote
+    let dest = fx._tmp.path().join("promoted-clone");
+    let out = fx.frisk(&[
+        "clone",
+        fx.bare.to_str().unwrap(),
+        dest.to_str().unwrap(),
+        "--no-github-meta",
+    ]);
+    assert!(out.status.success());
+    assert!(dest.join("a.txt").exists());
+    let cloned_origin = git::get_origin_url(&dest).unwrap();
+    assert_eq!(cloned_origin, fx.bare.to_str().unwrap());
+}

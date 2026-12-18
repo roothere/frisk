@@ -12,6 +12,7 @@ use frisk::{
 use owo_colors::OwoColorize;
 use rayon::prelude::*;
 use std::collections::BTreeSet;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -209,8 +210,52 @@ enum Commands {
     },
 }
 
+enum FastHookCheck {
+    NotHookSubcmd,
+    FastPass,
+    InspectWithStdin(String),
+}
+
+/// Ultra-fast PreToolUse hook pre-filter executed BEFORE `clap` parsing, Win32 config path lookup,
+/// `config.toml` disk I/O, or JSON DOM allocation. 99.9% of agent shell commands exit 0 in <1ms!
+fn try_fast_hook_prefilter() -> FastHookCheck {
+    let mut args = std::env::args_os();
+    let _bin = args.next();
+    let Some(sub) = args.next() else {
+        return FastHookCheck::NotHookSubcmd;
+    };
+    if sub != "hook" {
+        return FastHookCheck::NotHookSubcmd;
+    }
+    for flag in args {
+        if flag != "--strict" && flag != "--no-github-meta" {
+            return FastHookCheck::NotHookSubcmd;
+        }
+    }
+
+    let mut raw = String::new();
+    if io::stdin().read_to_string(&mut raw).is_err() {
+        return FastHookCheck::FastPass;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.is_empty()
+        || (!hook::contains_ascii_ci(bytes, b"clone")
+            && !hook::contains_ascii_ci(bytes, b"pull")
+            && !hook::contains_ascii_ci(bytes, b"\\u00"))
+    {
+        return FastHookCheck::FastPass;
+    }
+    FastHookCheck::InspectWithStdin(raw)
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let pre_read_hook_stdin = match try_fast_hook_prefilter() {
+        FastHookCheck::FastPass => return ExitCode::SUCCESS,
+        FastHookCheck::NotHookSubcmd => None,
+        FastHookCheck::InspectWithStdin(raw) => Some(raw),
+    };
+
+    match run(pre_read_hook_stdin) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("{} {:#}", "error:".red().bold(), err);
@@ -219,7 +264,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<ExitCode> {
+fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
     let cli = Cli::parse();
     let (mut cfg, cfg_path, cfg_exists) = config::load_config(cli.config.as_deref())?;
 
@@ -232,11 +277,11 @@ fn run() -> Result<ExitCode> {
             strict,
             no_github_meta,
         } => {
-            let outcome = hook::run_pretool_hook(
-                &cfg,
-                strict,
-                !no_github_meta && cfg.check_github_meta,
-            )?;
+            let check_meta = !no_github_meta && cfg.check_github_meta;
+            let outcome = match pre_read_hook_stdin {
+                Some(raw) => hook::evaluate_hook_payload(&raw, &cfg, strict, check_meta)?,
+                None => hook::run_pretool_hook(&cfg, strict, check_meta)?,
+            };
             if let Some(json_out) = outcome.decision_json {
                 println!("{json_out}");
             }

@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AiConfig {
@@ -77,7 +79,7 @@ fn default_cooldown_hours() -> u64 {
 }
 
 fn default_jobs() -> usize {
-    8
+    12
 }
 
 fn default_check_github_meta() -> bool {
@@ -157,16 +159,41 @@ pub fn save_config(cfg: &Config, path: &Path) -> Result<()> {
     Ok(())
 }
 
+type CachedRulesEntry = (PathBuf, Option<SystemTime>, Arc<Vec<CompiledCustomRule>>);
+
+/// Loads optional private local detection rules from `~/.config/frisk/rules.toml`
+/// with an mtime- and path-keyed in-memory cache so parallel repo scans compile regexes ONCE.
+pub fn load_custom_rules_cached() -> Arc<Vec<CompiledCustomRule>> {
+    static CACHE: OnceLock<Mutex<Option<CachedRulesEntry>>> = OnceLock::new();
+    let Ok(p) = rules_path() else {
+        return Arc::new(Vec::new());
+    };
+    let mtime = fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ref cached_path, cached_mtime, ref rules)) = *guard {
+            if *cached_path == p && cached_mtime == mtime {
+                return Arc::clone(rules);
+            }
+        }
+    }
+
+    let compiled = Arc::new(compile_custom_rules(&p));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((p, mtime, Arc::clone(&compiled)));
+    }
+    compiled
+}
+
 /// Loads optional private local detection rules from `~/.config/frisk/rules.toml`.
 /// Invalid regexes are skipped safely so a typo never crashes an agent hook.
 pub fn load_custom_rules() -> Vec<CompiledCustomRule> {
-    let Ok(p) = rules_path() else {
-        return Vec::new();
-    };
-    if !p.exists() {
-        return Vec::new();
-    }
-    let Ok(raw) = fs::read_to_string(&p) else {
+    (*load_custom_rules_cached()).clone()
+}
+
+fn compile_custom_rules(p: &Path) -> Vec<CompiledCustomRule> {
+    let Ok(raw) = fs::read_to_string(p) else {
         return Vec::new();
     };
     let Ok(parsed) = toml::from_str::<CustomRulesFile>(&raw) else {

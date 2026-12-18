@@ -21,8 +21,41 @@ pub struct HookOutcome {
     pub stderr_note: Option<String>,
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be lowercase ASCII).
+#[inline]
+pub fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let limit = haystack.len() - n;
+    let mut i = 0;
+    while i <= limit {
+        let b = haystack[i];
+        if b == first || b == first_upper {
+            let mut matched = true;
+            for j in 1..n {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Runs the universal `PreToolUse` hook reading Claude Code / Codex / Cursor / Gemini CLI
-/// tool-call JSON from `stdin`. Non-git commands return immediately in <2ms with `blocked = false`.
+/// tool-call JSON from `stdin`. Non-git commands return immediately in <1ms with `blocked = false`.
 pub fn run_pretool_hook(cfg: &Config, strict: bool, check_github_meta: bool) -> Result<HookOutcome> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
@@ -63,9 +96,9 @@ pub fn evaluate_hook_payload(
         });
     };
 
-    // Ultra-fast <1ms bypass for 99.9% of commands that don't invoke git clone/pull or gh repo clone
-    let low = cmd.to_lowercase();
-    if !low.contains("clone") && !low.contains("pull") {
+    // Ultra-fast <1ms zero-allocation bypass for 99.9% of commands that don't invoke git clone/pull
+    let cmd_bytes = cmd.as_bytes();
+    if !contains_ascii_ci(cmd_bytes, b"clone") && !contains_ascii_ci(cmd_bytes, b"pull") {
         return Ok(HookOutcome {
             blocked: false,
             decision_json: None,

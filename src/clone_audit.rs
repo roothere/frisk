@@ -1,7 +1,7 @@
 use crate::config;
 use crate::external;
-use crate::git::{self, AddedLine, ChangedFile, CommitInfo, RemoteInfo, TreeEntry};
-use crate::scanner::{self, Finding, RiskLevel, Severity};
+use crate::git::{self, ChangedFile, CommitInfo, RemoteInfo, TreeEntry};
+use crate::scanner::{self, Finding, PayloadScanner, RiskLevel, Severity};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -55,9 +55,9 @@ impl Default for CloneAuditOptions {
     }
 }
 
-/// Performs a zero-checkout quarantine clone of `url` into an isolated temp directory,
-/// inspects repository metadata (star-farm / fresh repo), scans all attack-surface paths,
-/// checks binary asset magic bytes (`.woff2`/`.png` disguises), and scans code/config/AI blobs.
+/// Performs a zero-checkout quarantine clone of `url` into an isolated temp directory
+/// (using partial-clone `--filter=blob:limit=4m` on remote hosts and fetching GitHub metadata
+/// in parallel), then batch-streams blobs via ONE `git cat-file --batch` call.
 /// ZERO files are ever written to the caller's target directory during audit.
 pub fn audit_url(url: &str, opts: &CloneAuditOptions) -> Result<CloneAuditReport> {
     let start = Instant::now();
@@ -66,14 +66,17 @@ pub fn audit_url(url: &str, opts: &CloneAuditOptions) -> Result<CloneAuditReport
 
     let tmp = tempfile::tempdir()?;
     let quarantine_dir = tmp.path().join("quarantine");
-    git::clone_no_checkout(&clone_url, &quarantine_dir, remote.is_local)?;
 
-    let report = audit_quarantined_repo(&quarantine_dir, url, &remote, opts, start)?;
-    Ok(report)
+    let (clone_res, github_meta) =
+        clone_and_fetch_meta(&clone_url, &quarantine_dir, &remote, opts, Some("4m"));
+    clone_res?;
+
+    audit_quarantined_repo(&quarantine_dir, url, &remote, opts, github_meta, start)
 }
 
 /// Audits `url` in `--no-checkout` quarantine and ONLY materializes a working tree into
 /// `dest` if the risk verdict is permitted (`Green`, or `Yellow` with `allow_yellow`, or `force`).
+/// Promotes the already-audited quarantine clone directly to `dest` with ZERO second network clone.
 pub fn safe_clone(
     url: &str,
     dest: &Path,
@@ -94,9 +97,13 @@ pub fn safe_clone(
 
     let tmp = tempfile::tempdir()?;
     let quarantine_dir = tmp.path().join("quarantine");
-    git::clone_no_checkout(&clone_url, &quarantine_dir, remote.is_local)?;
 
-    let report = audit_quarantined_repo(&quarantine_dir, url, &remote, opts, start)?;
+    // Full shallow clone (no blob filter) so promoting quarantine -> dest needs ZERO network!
+    let (clone_res, github_meta) =
+        clone_and_fetch_meta(&clone_url, &quarantine_dir, &remote, opts, None);
+    clone_res?;
+
+    let report = audit_quarantined_repo(&quarantine_dir, url, &remote, opts, github_meta, start)?;
 
     let allowed = match report.risk {
         RiskLevel::Green | RiskLevel::UpToDate => true,
@@ -110,15 +117,37 @@ pub fn safe_clone(
         return Ok((report, false));
     }
 
-    // Clone cleanly into dest without hooks and check out HEAD
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    git::clone_no_checkout(&clone_url, dest, remote.is_local)?;
-    git::checkout_head(dest)?;
+    git::promote_quarantine_to_dest(&quarantine_dir, dest, &clone_url)?;
     Ok((report, true))
+}
+
+fn clone_and_fetch_meta(
+    clone_url: &str,
+    quarantine_dir: &Path,
+    remote: &RemoteInfo,
+    opts: &CloneAuditOptions,
+    blob_limit: Option<&str>,
+) -> (Result<()>, Option<GithubRepoMeta>) {
+    let want_meta = opts.check_github_meta
+        && !remote.is_local
+        && remote.host.as_deref() == Some("github.com")
+        && remote.owner.is_some()
+        && remote.repo.is_some();
+
+    if !want_meta {
+        let res = git::clone_no_checkout_filtered(clone_url, quarantine_dir, remote.is_local, blob_limit);
+        return (res, None);
+    }
+
+    let owner = remote.owner.as_deref().unwrap();
+    let repo = remote.repo.as_deref().unwrap();
+    std::thread::scope(|s| {
+        let meta_h = s.spawn(|| fetch_github_meta(owner, repo));
+        let clone_res =
+            git::clone_no_checkout_filtered(clone_url, quarantine_dir, remote.is_local, blob_limit);
+        let meta = meta_h.join().ok().flatten();
+        (clone_res, meta)
+    })
 }
 
 fn audit_quarantined_repo(
@@ -126,30 +155,25 @@ fn audit_quarantined_repo(
     raw_url: &str,
     remote: &RemoteInfo,
     opts: &CloneAuditOptions,
+    github_meta: Option<GithubRepoMeta>,
     start: Instant,
 ) -> Result<CloneAuditReport> {
-    let head_sha = git::rev_parse(quarantine_dir, "HEAD").ok();
-    let head_commit = git::head_commit_info(quarantine_dir);
-    let tree = git::ls_tree_head(quarantine_dir)?;
-    let custom_rules = config::load_custom_rules();
+    // Run HEAD raw commit info (also supplies head_sha, 0 gpg spawns) and ls-tree in parallel
+    let (head_commit, tree_res) = std::thread::scope(|s| {
+        let head_h = s.spawn(|| git::head_commit_info(quarantine_dir));
+        let tree_res = git::ls_tree_head(quarantine_dir);
+        (head_h.join().ok().flatten(), tree_res)
+    });
+    let tree = tree_res?;
+    let head_sha = head_commit
+        .as_ref()
+        .map(|c| c.sha.clone())
+        .or_else(|| git::rev_parse(quarantine_dir, "HEAD").ok());
 
+    let custom_rules = config::load_custom_rules_cached();
     let mut findings = Vec::new();
 
-    // 1. Optional GitHub reputation & star-farm check
-    let github_meta = if opts.check_github_meta && !remote.is_local {
-        if remote.host.as_deref() == Some("github.com") {
-            if let (Some(owner), Some(repo)) = (&remote.owner, &remote.repo) {
-                fetch_github_meta(owner, repo)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    // 1. GitHub reputation & star-farm checks (already fetched in parallel with clone!)
     if let Some(ref meta) = github_meta {
         if meta.age_days < 7.0 {
             findings.push(Finding {
@@ -183,7 +207,7 @@ fn audit_quarantined_repo(
         }
     }
 
-    // 2. Surface analysis across ALL tree entries (treat every file as status "A")
+    // 2. Surface analysis across ALL tree entries
     let all_files: Vec<ChangedFile> = tree
         .iter()
         .map(|e| ChangedFile {
@@ -193,9 +217,6 @@ fn audit_quarantined_repo(
         })
         .collect();
 
-    // For initial clone, build manifests like package.json/Cargo.toml/Dockerfile are normal in
-    // almost every repo; only escalate high-risk autoexec hooks, AI configs, workflows, and binaries
-    // at surface level, while still scanning ALL manifests/code for actual malicious payloads!
     for cf in &all_files {
         let path_low = cf.path.to_lowercase().replace('\\', "/");
         let file_name = path_low.rsplit('/').next().unwrap_or(&path_low);
@@ -248,7 +269,11 @@ fn audit_quarantined_repo(
         }
     }
 
-    // 3. Prioritize & read blobs in memory via `git show HEAD:<path>` (zero disk checkout)
+    // 3. Prioritize text files (<= 256 KiB) and binary assets (16..=1 MiB)
+    const MAX_SCANNED_TEXT_FILES: usize = 250;
+    const MAX_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_SCANNED_ASSETS: usize = 60;
+
     let mut prioritized: Vec<(&TreeEntry, u8)> = tree
         .iter()
         .filter(|e| e.size > 0 && e.size <= 256 * 1024 && is_scannable_text_path(&e.path))
@@ -256,64 +281,91 @@ fn audit_quarantined_repo(
         .collect();
     prioritized.sort_by_key(|(e, prio)| (*prio, e.size));
 
-    const MAX_SCANNED_TEXT_FILES: usize = 250;
-    const MAX_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
     let total_scannable_files = prioritized.len();
-    let mut lines_buf: Vec<AddedLine> = Vec::new();
-    let mut scanned_files = 0usize;
-    let mut total_bytes = 0usize;
     let mut hit_cap = total_scannable_files > MAX_SCANNED_TEXT_FILES;
 
+    // Pre-apply the 4 MiB byte budget using exact sizes from `ls-tree -l` so we don't even
+    // read blobs over the cap through `cat-file --batch`!
+    let mut selected_text: Vec<&TreeEntry> = Vec::with_capacity(MAX_SCANNED_TEXT_FILES.min(total_scannable_files));
+    let mut budgeted_bytes = 0usize;
     for (entry, _) in prioritized.into_iter().take(MAX_SCANNED_TEXT_FILES) {
-        if total_bytes >= MAX_TOTAL_TEXT_BYTES {
+        if budgeted_bytes >= MAX_TOTAL_TEXT_BYTES {
             hit_cap = true;
             break;
         }
-        let Ok(bytes) = git::git_show_bytes(quarantine_dir, "HEAD", &entry.path) else {
-            continue;
-        };
-        // Skip binary blobs containing NUL bytes
-        if bytes.iter().take(512).any(|&b| b == 0) {
-            continue;
-        }
-        total_bytes += bytes.len();
-        scanned_files += 1;
-        let text = String::from_utf8_lossy(&bytes);
-        for (idx, line) in text.lines().enumerate() {
-            lines_buf.push(AddedLine {
-                file: entry.path.clone(),
-                line_no: idx + 1,
-                content: line.to_string(),
-            });
-        }
+        budgeted_bytes = budgeted_bytes.saturating_add(entry.size as usize);
+        selected_text.push(entry);
     }
 
-    findings.extend(scanner::analyze_payload_lines(&lines_buf, &custom_rules));
-
-    // 4. Snare-class fake asset check (`.woff2`, `.png`, `.jpg`, `.ttf`, `.ico`, `.pdf`)
-    const MAX_SCANNED_ASSETS: usize = 60;
-    let mut scanned_assets = 0usize;
-    for entry in tree
+    let selected_assets: Vec<&TreeEntry> = tree
         .iter()
         .filter(|e| e.size >= 16 && e.size <= 1024 * 1024 && scanner::is_checkable_asset_ext(&e.path))
         .take(MAX_SCANNED_ASSETS)
-    {
-        if let Ok(bytes) = git::git_show_bytes(quarantine_dir, "HEAD", &entry.path) {
-            scanned_assets += 1;
-            if let Some(f) = scanner::inspect_asset_bytes(&entry.path, &bytes) {
-                findings.push(f);
-            }
-        }
+        .collect();
+
+    let text_count = selected_text.len();
+    let mut batch_oids: Vec<&str> = Vec::with_capacity(text_count + selected_assets.len());
+    for e in &selected_text {
+        batch_oids.push(e.oid.as_str());
+    }
+    for e in &selected_assets {
+        batch_oids.push(e.oid.as_str());
     }
 
-    // 5. Optional external scanners (`zizmor` / `osv-scanner`)
-    if opts.run_external && !all_files.is_empty() {
-        findings.extend(external::run_external_scanners(
-            quarantine_dir,
-            "HEAD",
-            &all_files,
-        ));
-    }
+    // 4. Stream ALL text blobs + binary assets through ONE single `git cat-file --batch` pipe
+    //    IN PARALLEL with optional external scanners (`zizmor` + `osv-scanner`)!
+    let (scanned_files, scanned_assets, payload_findings, asset_findings, ext_findings) =
+        std::thread::scope(|s| {
+            let ext_handle = if opts.run_external && !tree.is_empty() {
+                Some(s.spawn(|| external::run_external_scanners_from_tree(quarantine_dir, &tree)))
+            } else {
+                None
+            };
+
+            let mut ps = PayloadScanner::new(&custom_rules);
+            let mut scanned_files = 0usize;
+            let mut scanned_assets = 0usize;
+            let mut asset_findings = Vec::new();
+
+            let _ = git::cat_file_batch_each(
+                quarantine_dir,
+                &batch_oids,
+                1024 * 1024,
+                |idx, bytes| {
+                    if idx < text_count {
+                        // Skip binary blobs containing NUL bytes in prefix
+                        if bytes.iter().take(512).any(|&b| b == 0) {
+                            return;
+                        }
+                        scanned_files += 1;
+                        let text = String::from_utf8_lossy(bytes);
+                        ps.scan_file_text(&selected_text[idx].path, &text);
+                    } else {
+                        let asset_entry = selected_assets[idx - text_count];
+                        scanned_assets += 1;
+                        if let Some(f) = scanner::inspect_asset_bytes(&asset_entry.path, bytes) {
+                            asset_findings.push(f);
+                        }
+                    }
+                },
+            );
+
+            let ext_findings = ext_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+
+            (
+                scanned_files,
+                scanned_assets,
+                ps.finish(),
+                asset_findings,
+                ext_findings,
+            )
+        });
+
+    findings.extend(payload_findings);
+    findings.extend(asset_findings);
+    findings.extend(ext_findings);
 
     findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
     let risk = scanner::grade_risk(&findings);
@@ -423,9 +475,9 @@ fn is_scannable_text_path(path: &str) -> bool {
         return true;
     }
     [
-        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".ps1",
-        ".bat", ".cmd", ".vbs", ".rb", ".php", ".go", ".rs", ".json", ".toml", ".yml", ".yaml",
-        ".md", ".txt", ".env", ".ini", ".cfg",
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".ps1", ".bat",
+        ".cmd", ".vbs", ".rb", ".php", ".go", ".rs", ".json", ".toml", ".yml", ".yaml", ".md",
+        ".txt", ".env", ".ini", ".cfg",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
