@@ -1,54 +1,100 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 104" width="420" height="104" role="img" aria-label="frisk — Pre-clone Git quarantine for AI agents">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 430 108" width="430" height="108" role="img" aria-label="frisk — Pre-clone Git quarantine for AI agents">
   <defs>
-    <linearGradient id="archGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#10B981"/>
+    
+    <linearGradient id="ldBoxBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#131922"/>
+      <stop offset="100%" stop-color="#0B0F16"/>
     </linearGradient>
-    <linearGradient id="beamGrad" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0"/>
-      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.95"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    <linearGradient id="ldBoxRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A371F7" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#30363D" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#3FB950" stop-opacity="0.72"/>
     </linearGradient>
-    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="2.5" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
+    <radialGradient id="ldGlowPurple" cx="80%" cy="22%" r="55%">
+      <stop offset="0%" stop-color="#8957E5" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#8957E5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ldGlowGreen" cx="30%" cy="85%" r="55%">
+      <stop offset="0%" stop-color="#3FB950" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#3FB950" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ldStem" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#3FB950"/>
+      <stop offset="46%" stop-color="#58A6FF"/>
+      <stop offset="100%" stop-color="#F0F6FC"/>
+    </linearGradient>
+    <linearGradient id="ldPurpleBranch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E6EDF3"/>
+      <stop offset="32%" stop-color="#8957E5"/>
+      <stop offset="100%" stop-color="#BC8CFF"/>
+    </linearGradient>
+    <linearGradient id="ldGreenBranch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#58A6FF"/>
+      <stop offset="40%" stop-color="#238636"/>
+      <stop offset="100%" stop-color="#56D364"/>
+    </linearGradient>
+    <filter id="ldSoftGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.8" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
-    <style>
-      .scanline { animation: sweep 2.6s ease-in-out infinite; }
-      @keyframes sweep {
-        0%, 100% { transform: translateY(0px); opacity: 0.9; }
-        50% { transform: translateY(34px); opacity: 1; }
-      }
-    </style>
+    
   </defs>
+  
+    <g transform="translate(6,8) scale(0.76667)">
+      <!-- Squircle Icon Base -->
+      <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#ldBoxBg)" stroke="url(#ldBoxRim)" stroke-width="2.4"/>
+      <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#ldGlowPurple)"/>
+      <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#ldGlowGreen)"/>
 
-  <!-- Emblem Container -->
-  <rect x="8" y="10" width="84" height="84" rx="18" fill="#0B1120" stroke="#1E293B" stroke-width="2"/>
+      <!-- Subtle internal Git-network ghost rails & checkpoint scan line -->
+      <g opacity="0.28">
+        <path d="M22 100 V20" stroke="#30363D" stroke-width="1.4" stroke-dasharray="3 5"/>
+        <path d="M60 18 V102" stroke="#58A6FF" stroke-width="1.5" stroke-dasharray="3 4"/>
+        <path d="M98 20 V100" stroke="#30363D" stroke-width="1.4" stroke-dasharray="3 5"/>
+        <!-- Ghost merge arc connecting upper & middle lane -->
+        <path d="M85 26 C96 26, 98 42, 90 52" fill="none" stroke="#8957E5" stroke-width="1.6" stroke-dasharray="2.5 3.5"/>
+      </g>
 
-  <!-- Precision Quarantine Scan Gate Brackets -->
-  <path d="M26 32 V24 H36" fill="none" stroke="url(#archGrad)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M64 24 H74 V32" fill="none" stroke="url(#archGrad)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M26 72 V80 H36" fill="none" stroke="url(#archGrad)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M64 80 H74 V72" fill="none" stroke="url(#archGrad)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      <!-- Main vertical stem of F (local main / verified HEAD -> branch root) -->
+      <line x1="36" y1="30" x2="36" y2="90" stroke="url(#ldStem)" stroke-width="10.5" stroke-linecap="round"/>
 
-  <!-- Minimal Git Commit/Branch Graph inside Gate -->
-  <line x1="42" y1="35" x2="42" y2="69" stroke="#94A3B8" stroke-width="2.6" stroke-linecap="round"/>
-  <path d="M42 54 C42 46, 58 46, 58 39" fill="none" stroke="#94A3B8" stroke-width="2.6" stroke-linecap="round"/>
-  <circle cx="42" cy="35" r="4.2" fill="#0B1120" stroke="#E2E8F0" stroke-width="2.5"/>
-  <circle cx="58" cy="39" r="4.2" fill="#0B1120" stroke="#38BDF8" stroke-width="2.5"/>
-  <circle cx="42" cy="69" r="4.2" fill="#10B981" stroke="#10B981" stroke-width="1"/>
+      <!-- Upper branch bar of F: GitHub MERGED PR PURPLE -->
+      <path d="M36 44 C36 30, 44 26, 58 26 H85" fill="none" stroke="url(#ldPurpleBranch)" stroke-width="10.5" stroke-linecap="round"/>
 
-  <!-- Animated Laser Scanline -->
-  <g class="scanline" filter="url(#glow)">
-    <rect x="20" y="33" width="60" height="2.4" rx="1.2" fill="url(#beamGrad)"/>
-  </g>
+      <!-- Middle branch bar of F: GitHub OPEN / PUSH GREEN -->
+      <path d="M36 72 C36 60, 44 57, 58 57 H76" fill="none" stroke="url(#ldGreenBranch)" stroke-width="10.5" stroke-linecap="round"/>
 
-  <!-- Wordmark (Dark Mode: crisp light text) -->
-  <text x="110" y="61" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', Consolas, monospace" font-size="48" font-weight="800" letter-spacing="-1.5" fill="#F8FAFC">frisk</text>
-  <rect x="272" y="31" width="66" height="22" rx="6" fill="#0F172A" stroke="#334155" stroke-width="1.2"/>
-  <text x="305" y="46" text-anchor="middle" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="11.5" font-weight="700" fill="#38BDF8">v0.2.0</text>
-  <text x="112" y="83" font-family="ui-sans-serif, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" letter-spacing="1.6" fill="#94A3B8">PRE-CLONE GIT QUARANTINE</text>
+      
+        <!-- Animated commit dots travelling up stem into purple merge & green push branches -->
+        <circle r="3.2" fill="#D2A8FF" filter="url(#ldSoftGlow)">
+          <animateMotion dur="3.6s" begin="-0.4s" repeatCount="indefinite"
+            path="M36 90 V44 C36 30, 44 26, 58 26 H85"/>
+        </circle>
+        <circle r="3.0" fill="#7EE787" filter="url(#ldSoftGlow)">
+          <animateMotion dur="3.2s" begin="-1.9s" repeatCount="indefinite"
+            path="M36 90 V72 C36 60, 44 57, 58 57 H76"/>
+        </circle>
+        
+
+      <!-- GitHub Semantic Commit Nodes -->
+      <!-- 1. Bottom root node: Verified Local HEAD (Green) -->
+      <circle cx="36" cy="90" r="8.8" fill="#0D1117" stroke="#3FB950" stroke-width="4.2"/>
+      <circle cx="36" cy="90" r="2.8" fill="#7EE787"/>
+
+      <!-- 2. Mid-stem junction node: Pull / Checkpoint (GitHub Blue) -->
+      <circle cx="36" cy="60" r="5.6" fill="#0D1117" stroke="#58A6FF" stroke-width="3.2"/>
+
+      <!-- 3. Top-right tip node: GitHub Merged PR (Purple ring + glow core) -->
+      <circle cx="85" cy="26" r="9.4" fill="#0D1117" stroke="#A371F7" stroke-width="4.4" filter="url(#ldSoftGlow)"/>
+      <circle cx="85" cy="26" r="3.1" fill="#D2A8FF"/>
+
+      <!-- 4. Mid-right tip node: GitHub Verified Push / Open PR (Green solid + inner dot) -->
+      <circle cx="76" cy="57" r="8.8" fill="#3FB950" stroke="#0D1117" stroke-width="2.8" filter="url(#ldSoftGlow)"/>
+      <circle cx="76" cy="57" r="2.8" fill="#E6EDF3"/>
+    </g>
+    
+  <text x="114" y="63" font-family="ui-monospace, 'Cascadia Code', 'JetBrains Mono', Consolas, monospace" font-size="50" font-weight="800" letter-spacing="-1.6" fill="#F0F6FC">frisk</text>
+  <rect x="278" y="31" width="68" height="23" rx="11.5" fill="#1F1633" stroke="#8957E5" stroke-width="1.2"/>
+  <text x="312" y="46.5" text-anchor="middle" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="11.5" font-weight="700" fill="#D2A8FF">v0.2.0</text>
+  <text x="116" y="86" font-family="ui-sans-serif, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" letter-spacing="1.5" fill="#8B949E">PRE-CLONE GIT QUARANTINE</text>
 </svg>

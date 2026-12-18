@@ -1,0 +1,353 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 310" width="960" height="310" role="img" aria-label="frisk — Pre-clone Git quarantine for AI agents with animated GitHub branch network">
+  <defs>
+    
+    <linearGradient id="hlIcoBoxBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#161B22"/>
+      <stop offset="100%" stop-color="#0D1117"/>
+    </linearGradient>
+    <linearGradient id="hlIcoBoxRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8957E5" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#30363D" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#2EA043" stop-opacity="0.72"/>
+    </linearGradient>
+    <radialGradient id="hlIcoGlowPurple" cx="80%" cy="22%" r="55%">
+      <stop offset="0%" stop-color="#8957E5" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#8957E5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hlIcoGlowGreen" cx="30%" cy="85%" r="55%">
+      <stop offset="0%" stop-color="#3FB950" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#3FB950" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hlIcoStem" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#3FB950"/>
+      <stop offset="46%" stop-color="#58A6FF"/>
+      <stop offset="100%" stop-color="#F0F6FC"/>
+    </linearGradient>
+    <linearGradient id="hlIcoPurpleBranch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E6EDF3"/>
+      <stop offset="32%" stop-color="#8957E5"/>
+      <stop offset="100%" stop-color="#BC8CFF"/>
+    </linearGradient>
+    <linearGradient id="hlIcoGreenBranch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#58A6FF"/>
+      <stop offset="40%" stop-color="#238636"/>
+      <stop offset="100%" stop-color="#56D364"/>
+    </linearGradient>
+    <filter id="hlIcoSoftGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.8" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    
+
+    <clipPath id="hlCardClip">
+      <rect x="2" y="2" width="956" height="306" rx="16"/>
+    </clipPath>
+
+    <radialGradient id="hlAmbPurple" cx="16%" cy="20%" r="48%">
+      <stop offset="0%" stop-color="#8957E5" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#8957E5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hlAmbGreen" cx="84%" cy="76%" r="50%">
+      <stop offset="0%" stop-color="#3FB950" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#3FB950" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hlAmbBlue" cx="50%" cy="10%" r="45%">
+      <stop offset="0%" stop-color="#58A6FF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#58A6FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hlAmbRed" cx="82%" cy="88%" r="22%">
+      <stop offset="0%" stop-color="#F85149" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#F85149" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="hlBorderGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6639BA" stop-opacity="0.65"/>
+      <stop offset="35%" stop-color="#D0D7DE" stop-opacity="1"/>
+      <stop offset="68%" stop-color="#D0D7DE" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#116329" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <filter id="hlDotGlow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="2.6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+
+    <style>
+      .t-mono { font-family: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Consolas, monospace; }
+      .t-sans { font-family: ui-sans-serif, -apple-system, 'Segoe UI', Inter, sans-serif; }
+      .flow-rail { stroke-dasharray: 8 14; animation: railFlow 3.2s linear infinite; }
+      .flow-rail-rev { stroke-dasharray: 6 12; animation: railFlowRev 2.6s linear infinite; }
+      .block-ring { animation: blockPulse 2.4s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+      @keyframes railFlow { to { stroke-dashoffset: -44; } }
+      @keyframes railFlowRev { to { stroke-dashoffset: 36; } }
+      @keyframes blockPulse {
+        0%, 100% { opacity: 0.45; transform: scale(0.92); }
+        50% { opacity: 1; transform: scale(1.16); }
+      }
+    </style>
+  </defs>
+
+  <!-- Outer Rounded Canvas (Transparent outside rx=16 -> zero dark box on GitHub) -->
+  <rect x="2" y="2" width="956" height="306" rx="16" fill="#F6F8FA" stroke="url(#hlBorderGrad)" stroke-width="1.6"/>
+
+  <g clip-path="url(#hlCardClip)">
+    <!-- Subtle GitHub Semantic Ambient Glows -->
+    <rect x="0" y="0" width="960" height="310" fill="url(#hlAmbPurple)"/>
+    <rect x="0" y="0" width="960" height="310" fill="url(#hlAmbGreen)"/>
+    <rect x="0" y="0" width="960" height="310" fill="url(#hlAmbBlue)"/>
+    <rect x="0" y="0" width="960" height="310" fill="url(#hlAmbRed)"/>
+
+    <!-- Subtle Vertical Commit-Timeline Gridlines -->
+    <g stroke="#D8DEE4" stroke-width="1" stroke-dasharray="3 6" opacity="0.65">
+      <line x1="84" y1="0" x2="84" y2="310"/>
+      <line x1="184" y1="0" x2="184" y2="310"/>
+      <line x1="290" y1="0" x2="290" y2="310"/>
+      <line x1="416" y1="0" x2="416" y2="310"/>
+      <line x1="544" y1="0" x2="544" y2="310"/>
+      <line x1="684" y1="0" x2="684" y2="310"/>
+      <line x1="790" y1="0" x2="790" y2="310"/>
+      <line x1="884" y1="0" x2="884" y2="310"/>
+    </g>
+
+    <!-- LIVING INTERTWINING GIT BRANCH NETWORK (Base Rails) -->
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round" opacity="0.42">
+      <path d="M 14 54 H 116 C 158 54, 174 26, 224 26 H 416 C 464 26, 480 62, 532 62 H 714 C 760 62, 778 32, 826 32 H 946"   stroke="#8250DF"      stroke-width="2.6"/>
+      <path d="M 14 96 H 84 C 128 96, 144 54, 192 54 H 316 C 362 54, 382 26, 434 26" stroke="#6639BA" stroke-width="2.1"/>
+      <path d="M 14 146 H 74 C 118 146, 134 102, 184 102 H 362 C 414 102, 436 144, 492 144 H 684 C 734 144, 756 96, 808 96 H 946"    stroke="#0969DA"        stroke-width="2.5"/>
+      <path d="M 640 144 C 686 144, 704 184, 754 184 H 856 C 892 184, 906 146, 946 146"  stroke="#0969DA"        stroke-width="1.9"/>
+      <path d="M 14 214 H 134 C 180 214, 200 174, 254 174 H 526 C 578 174, 600 214, 654 214 H 790 C 832 214, 850 184, 892 184 H 946"   stroke="#1A7F37"       stroke-width="2.8"/>
+      <path d="M 134 214 C 180 214, 198 258, 252 258 H 468 C 520 258, 540 214, 594 214"   stroke="#116329"  stroke-width="2.1"/>
+      <path d="M 14 276 H 168 C 216 276, 236 286, 290 286 H 592 C 642 286, 664 248, 718 248 H 840 C 880 248, 898 278, 946 278"   stroke="#6639BA" stroke-width="2.1"/>
+      <path d="M 14 178 H 58 C 92 178, 108 242, 158 242 H 236"   stroke="#9A6700"       stroke-width="2.0" stroke-dasharray="5 5"/>
+      <path d="M 946 232 H 862 C 830 232, 818 264, 774 264 H 748"    stroke="#CF222E"         stroke-width="2.3" stroke-dasharray="6 4"/>
+      <path d="M 14 28 H 76 C 106 28, 118 68, 152 68 H 168"     stroke="#CF222E"         stroke-width="2.1" stroke-dasharray="6 4"/>
+    </g>
+
+    <!-- Subtle Animated Energy Pulses Running Along Branch Tracks -->
+    <g fill="none" stroke-linecap="round" opacity="0.48">
+      <path d="M 14 54 H 116 C 158 54, 174 26, 224 26 H 416 C 464 26, 480 62, 532 62 H 714 C 760 62, 778 32, 826 32 H 946" stroke="#8250DF" stroke-width="2.2" class="flow-rail"/>
+      <path d="M 14 146 H 74 C 118 146, 134 102, 184 102 H 362 C 414 102, 436 144, 492 144 H 684 C 734 144, 756 96, 808 96 H 946"  stroke="#0969DA"   stroke-width="2.0" class="flow-rail"/>
+      <path d="M 14 214 H 134 C 180 214, 200 174, 254 174 H 526 C 578 174, 600 214, 654 214 H 790 C 832 214, 850 184, 892 184 H 946" stroke="#1A7F37"  stroke-width="2.4" class="flow-rail"/>
+      <path d="M 946 232 H 862 C 830 232, 818 264, 774 264 H 748"  stroke="#CF222E"    stroke-width="2.2" class="flow-rail-rev"/>
+    </g>
+
+    <!-- Static Commit / Merge Junction Nodes -->
+    <g>
+      <circle cx="116" cy="54" r="4.4" fill="#FFFFFF" stroke="#8250DF" stroke-width="2.4"/><circle cx="224" cy="26" r="4.8" fill="#8250DF" stroke="#FFFFFF" stroke-width="2"/><circle cx="416" cy="26" r="5.2" fill="#FFFFFF" stroke="#8250DF" stroke-width="2.4"/><circle cx="532" cy="62" r="4.6" fill="#8250DF" stroke="#FFFFFF" stroke-width="2"/><circle cx="714" cy="62" r="5.0" fill="#FFFFFF" stroke="#8250DF" stroke-width="2.4"/><circle cx="826" cy="32" r="5.2" fill="#8250DF" stroke="#FFFFFF" stroke-width="2"/><circle cx="84" cy="96" r="4.0" fill="#FFFFFF" stroke="#6639BA" stroke-width="2.4"/><circle cx="184" cy="102" r="4.8" fill="#0969DA" stroke="#FFFFFF" stroke-width="2"/><circle cx="684" cy="144" r="5.0" fill="#FFFFFF" stroke="#0969DA" stroke-width="2.4"/><circle cx="808" cy="96" r="5.2" fill="#0969DA" stroke="#FFFFFF" stroke-width="2"/><circle cx="856" cy="184" r="4.4" fill="#FFFFFF" stroke="#0969DA" stroke-width="2.4"/><circle cx="134" cy="214" r="5.2" fill="#1A7F37" stroke="#FFFFFF" stroke-width="2"/><circle cx="254" cy="174" r="4.6" fill="#FFFFFF" stroke="#1A7F37" stroke-width="2.4"/><circle cx="594" cy="214" r="5.2" fill="#1A7F37" stroke="#FFFFFF" stroke-width="2"/><circle cx="790" cy="214" r="5.0" fill="#FFFFFF" stroke="#1A7F37" stroke-width="2.4"/><circle cx="892" cy="184" r="4.8" fill="#1A7F37" stroke="#FFFFFF" stroke-width="2"/><circle cx="252" cy="258" r="4.4" fill="#FFFFFF" stroke="#116329" stroke-width="2.4"/><circle cx="468" cy="258" r="4.6" fill="#1A7F37" stroke="#FFFFFF" stroke-width="2"/><circle cx="168" cy="276" r="4.4" fill="#FFFFFF" stroke="#6639BA" stroke-width="2.4"/><circle cx="718" cy="248" r="4.8" fill="#8250DF" stroke="#FFFFFF" stroke-width="2"/><circle cx="840" cy="248" r="4.4" fill="#FFFFFF" stroke="#8250DF" stroke-width="2.4"/><circle cx="158" cy="242" r="4.4" fill="#9A6700" stroke="#FFFFFF" stroke-width="2"/>
+    </g>
+
+    <!-- Quarantine Intercept Stop-Gates on Hostile Red Branches -->
+    <!-- Right Red Gate at (748, 264) -->
+    <g>
+      <circle cx="748" cy="264" r="11" fill="none" stroke="#CF222E" stroke-width="1.6" class="block-ring"/>
+      <circle cx="748" cy="264" r="6.5" fill="#FFFFFF" stroke="#CF222E" stroke-width="2.4"/>
+      <path d="M745.4 261.4 L750.6 266.6 M750.6 261.4 L745.4 266.6" stroke="#CF222E" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+    <!-- Left Red Gate at (168, 68) -->
+    <g>
+      <circle cx="168" cy="68" r="10" fill="none" stroke="#CF222E" stroke-width="1.5" class="block-ring"/>
+      <circle cx="168" cy="68" r="6" fill="#FFFFFF" stroke="#CF222E" stroke-width="2.2"/>
+      <path d="M165.7 65.7 L170.3 70.3 M170.3 65.7 L165.7 70.3" stroke="#CF222E" stroke-width="1.7" stroke-linecap="round"/>
+    </g>
+    <!-- Amber Cooldown Gate at (236, 242) -->
+    <g>
+      <circle cx="236" cy="242" r="5.6" fill="#FFFFFF" stroke="#9A6700" stroke-width="2.2"/>
+      <circle cx="236" cy="242" r="2.1" fill="#9A6700"/>
+    </g>
+
+    <!-- Animated Glowing Commit Packets Traveling Along All Branches -->
+    <g>
+      
+      <g>
+        <circle r="7.2" fill="#8250DF" opacity="0.26"/>
+        <circle r="3.8" fill="#8250DF" filter="url(#hlDotGlow)"/>
+        <circle r="1.5" fill="#F0E6FF"/>
+        <animateMotion dur="7.6s" begin="-1.2s" repeatCount="indefinite" path="M 14 54 H 116 C 158 54, 174 26, 224 26 H 416 C 464 26, 480 62, 532 62 H 714 C 760 62, 778 32, 826 32 H 946"/>
+      </g>
+      <g>
+        <circle r="6.6" fill="#8250DF" opacity="0.26"/>
+        <circle r="3.2" fill="#8250DF" filter="url(#hlDotGlow)"/>
+        <circle r="1.3" fill="#F0E6FF"/>
+        <animateMotion dur="7.6s" begin="-5.0s" repeatCount="indefinite" path="M 14 54 H 116 C 158 54, 174 26, 224 26 H 416 C 464 26, 480 62, 532 62 H 714 C 760 62, 778 32, 826 32 H 946"/>
+      </g>
+      <g>
+        <circle r="6.7" fill="#8250DF" opacity="0.26"/>
+        <circle r="3.3" fill="#8250DF" filter="url(#hlDotGlow)"/>
+        <circle r="1.3" fill="#FFFFFF"/>
+        <animateMotion dur="5.2s" begin="-2.1s" repeatCount="indefinite" path="M 14 96 H 84 C 128 96, 144 54, 192 54 H 316 C 362 54, 382 26, 434 26"/>
+      </g>
+      <g>
+        <circle r="6.2" fill="#8250DF" opacity="0.26"/>
+        <circle r="2.8" fill="#8250DF" filter="url(#hlDotGlow)"/>
+        <circle r="1.2" fill="#F0E6FF"/>
+        <animateMotion dur="5.2s" begin="-4.6s" repeatCount="indefinite" path="M 14 96 H 84 C 128 96, 144 54, 192 54 H 316 C 362 54, 382 26, 434 26"/>
+      </g>
+      <g>
+        <circle r="7.2" fill="#0969DA" opacity="0.26"/>
+        <circle r="3.8" fill="#0969DA" filter="url(#hlDotGlow)"/>
+        <circle r="1.5" fill="#E6F4FF"/>
+        <animateMotion dur="8.4s" begin="-0.6s" repeatCount="indefinite" path="M 14 146 H 74 C 118 146, 134 102, 184 102 H 362 C 414 102, 436 144, 492 144 H 684 C 734 144, 756 96, 808 96 H 946"/>
+      </g>
+      <g>
+        <circle r="6.5" fill="#0969DA" opacity="0.26"/>
+        <circle r="3.1" fill="#0969DA" filter="url(#hlDotGlow)"/>
+        <circle r="1.2" fill="#E6F4FF"/>
+        <animateMotion dur="8.4s" begin="-4.8s" repeatCount="indefinite" path="M 14 146 H 74 C 118 146, 134 102, 184 102 H 362 C 414 102, 436 144, 492 144 H 684 C 734 144, 756 96, 808 96 H 946"/>
+      </g>
+      <g>
+        <circle r="6.4" fill="#0969DA" opacity="0.26"/>
+        <circle r="3.0" fill="#0969DA" filter="url(#hlDotGlow)"/>
+        <circle r="1.2" fill="#FFFFFF"/>
+        <animateMotion dur="4.6s" begin="-1.5s" repeatCount="indefinite" path="M 640 144 C 686 144, 704 184, 754 184 H 856 C 892 184, 906 146, 946 146"/>
+      </g>
+      <g>
+        <circle r="7.4" fill="#1A7F37" opacity="0.26"/>
+        <circle r="4.0" fill="#1A7F37" filter="url(#hlDotGlow)"/>
+        <circle r="1.6" fill="#E6FFED"/>
+        <animateMotion dur="7.0s" begin="-2.8s" repeatCount="indefinite" path="M 14 214 H 134 C 180 214, 200 174, 254 174 H 526 C 578 174, 600 214, 654 214 H 790 C 832 214, 850 184, 892 184 H 946"/>
+      </g>
+      <g>
+        <circle r="6.6" fill="#1A7F37" opacity="0.26"/>
+        <circle r="3.2" fill="#1A7F37" filter="url(#hlDotGlow)"/>
+        <circle r="1.3" fill="#E6FFED"/>
+        <animateMotion dur="7.0s" begin="-6.2s" repeatCount="indefinite" path="M 14 214 H 134 C 180 214, 200 174, 254 174 H 526 C 578 174, 600 214, 654 214 H 790 C 832 214, 850 184, 892 184 H 946"/>
+      </g>
+      <g>
+        <circle r="6.8" fill="#1A7F37" opacity="0.26"/>
+        <circle r="3.4" fill="#1A7F37" filter="url(#hlDotGlow)"/>
+        <circle r="1.4" fill="#E6FFED"/>
+        <animateMotion dur="5.8s" begin="-0.9s" repeatCount="indefinite" path="M 134 214 C 180 214, 198 258, 252 258 H 468 C 520 258, 540 214, 594 214"/>
+      </g>
+      <g>
+        <circle r="6.2" fill="#1A7F37" opacity="0.26"/>
+        <circle r="2.8" fill="#1A7F37" filter="url(#hlDotGlow)"/>
+        <circle r="1.2" fill="#FFFFFF"/>
+        <animateMotion dur="5.8s" begin="-3.8s" repeatCount="indefinite" path="M 134 214 C 180 214, 198 258, 252 258 H 468 C 520 258, 540 214, 594 214"/>
+      </g>
+      <g>
+        <circle r="6.9" fill="#8250DF" opacity="0.26"/>
+        <circle r="3.5" fill="#8250DF" filter="url(#hlDotGlow)"/>
+        <circle r="1.4" fill="#F0E6FF"/>
+        <animateMotion dur="9.2s" begin="-3.4s" repeatCount="indefinite" path="M 14 276 H 168 C 216 276, 236 286, 290 286 H 592 C 642 286, 664 248, 718 248 H 840 C 880 248, 898 278, 946 278"/>
+      </g>
+      <g>
+        <circle r="6.4" fill="#0969DA" opacity="0.26"/>
+        <circle r="3.0" fill="#0969DA" filter="url(#hlDotGlow)"/>
+        <circle r="1.2" fill="#E6F4FF"/>
+        <animateMotion dur="9.2s" begin="-7.8s" repeatCount="indefinite" path="M 14 276 H 168 C 216 276, 236 286, 290 286 H 592 C 642 286, 664 248, 718 248 H 840 C 880 248, 898 278, 946 278"/>
+      </g>
+      <g>
+        <circle r="6.7" fill="#9A6700" opacity="0.26"/>
+        <circle r="3.3" fill="#9A6700" filter="url(#hlDotGlow)"/>
+        <circle r="1.3" fill="#FFF8DB"/>
+        <animateMotion dur="4.4s" begin="-1.7s" repeatCount="indefinite" path="M 14 178 H 58 C 92 178, 108 242, 158 242 H 236"/>
+      </g>
+      <g>
+        <circle r="7.1" fill="#CF222E" opacity="0.26"/>
+        <circle r="3.7" fill="#CF222E" filter="url(#hlDotGlow)"/>
+        <circle r="1.5" fill="#FFDCE0"/>
+        <animateMotion dur="3.2s" begin="-0.8s" repeatCount="indefinite" path="M 946 232 H 862 C 830 232, 818 264, 774 264 H 748"/>
+      </g>
+      <g>
+        <circle r="6.9" fill="#CF222E" opacity="0.26"/>
+        <circle r="3.5" fill="#CF222E" filter="url(#hlDotGlow)"/>
+        <circle r="1.4" fill="#FFDCE0"/>
+        <animateMotion dur="3.0s" begin="-1.4s" repeatCount="indefinite" path="M 14 28 H 76 C 106 28, 118 68, 152 68 H 168"/>
+      </g>
+    </g>
+
+    <!-- Delicate Git-Event Micro-Labels at Network Perimeter (zero collision with branches/nodes) -->
+    <g class="t-mono" font-size="9.5" font-weight="600" opacity="0.72">
+      <text x="242" y="18" fill="#8250DF">merge · pr#42</text>
+      <text x="844" y="23" fill="#8250DF">merged ✓</text>
+      <text x="26" y="138" fill="#0969DA">pull · origin</text>
+      <text x="844" y="88" fill="#0969DA">fetch · safe</text>
+      <text x="26" y="206" fill="#1A7F37">push · main</text>
+      <text x="844" y="206" fill="#1A7F37">HEAD · verified</text>
+      <text x="26" y="294" fill="#8250DF">git-graph</text>
+      <text x="766" y="293" fill="#CF222E">✕ blocked · RED</text>
+      <text x="76" y="261" fill="#9A6700">cooldown 24h</text>
+    </g>
+
+    <!-- Translucent Center Focus Glass Stage (branches flow organically underneath) -->
+    <rect x="196" y="44" width="568" height="222" rx="18" fill="#FFFFFF" fill-opacity="0.90" stroke="#D0D7DE" stroke-width="1.2"/>
+
+    <!-- Centerpiece Lockup: Evolved #1 BRANCH F + Wordmark + Tagline + Semantic Pills -->
+    
+    <g transform="translate(226,68) scale(0.80000)">
+      <!-- Squircle Icon Base -->
+      <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#hlIcoBoxBg)" stroke="url(#hlIcoBoxRim)" stroke-width="2.4"/>
+      <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#hlIcoGlowPurple)"/>
+      <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#hlIcoGlowGreen)"/>
+
+      <!-- Subtle internal Git-network ghost rails & checkpoint scan line -->
+      <g opacity="0.28">
+        <path d="M22 100 V20" stroke="#30363D" stroke-width="1.4" stroke-dasharray="3 5"/>
+        <path d="M60 18 V102" stroke="#58A6FF" stroke-width="1.5" stroke-dasharray="3 4"/>
+        <path d="M98 20 V100" stroke="#30363D" stroke-width="1.4" stroke-dasharray="3 5"/>
+        <!-- Ghost merge arc connecting upper & middle lane -->
+        <path d="M85 26 C96 26, 98 42, 90 52" fill="none" stroke="#8957E5" stroke-width="1.6" stroke-dasharray="2.5 3.5"/>
+      </g>
+
+      <!-- Main vertical stem of F (local main / verified HEAD -> branch root) -->
+      <line x1="36" y1="30" x2="36" y2="90" stroke="url(#hlIcoStem)" stroke-width="10.5" stroke-linecap="round"/>
+
+      <!-- Upper branch bar of F: GitHub MERGED PR PURPLE -->
+      <path d="M36 44 C36 30, 44 26, 58 26 H85" fill="none" stroke="url(#hlIcoPurpleBranch)" stroke-width="10.5" stroke-linecap="round"/>
+
+      <!-- Middle branch bar of F: GitHub OPEN / PUSH GREEN -->
+      <path d="M36 72 C36 60, 44 57, 58 57 H76" fill="none" stroke="url(#hlIcoGreenBranch)" stroke-width="10.5" stroke-linecap="round"/>
+
+      
+        <!-- Animated commit dots travelling up stem into purple merge & green push branches -->
+        <circle r="3.2" fill="#D2A8FF" filter="url(#hlIcoSoftGlow)">
+          <animateMotion dur="3.6s" begin="-0.4s" repeatCount="indefinite"
+            path="M36 90 V44 C36 30, 44 26, 58 26 H85"/>
+        </circle>
+        <circle r="3.0" fill="#7EE787" filter="url(#hlIcoSoftGlow)">
+          <animateMotion dur="3.2s" begin="-1.9s" repeatCount="indefinite"
+            path="M36 90 V72 C36 60, 44 57, 58 57 H76"/>
+        </circle>
+        
+
+      <!-- GitHub Semantic Commit Nodes -->
+      <!-- 1. Bottom root node: Verified Local HEAD (Green) -->
+      <circle cx="36" cy="90" r="8.8" fill="#0D1117" stroke="#3FB950" stroke-width="4.2"/>
+      <circle cx="36" cy="90" r="2.8" fill="#7EE787"/>
+
+      <!-- 2. Mid-stem junction node: Pull / Checkpoint (GitHub Blue) -->
+      <circle cx="36" cy="60" r="5.6" fill="#0D1117" stroke="#58A6FF" stroke-width="3.2"/>
+
+      <!-- 3. Top-right tip node: GitHub Merged PR (Purple ring + glow core) -->
+      <circle cx="85" cy="26" r="9.4" fill="#0D1117" stroke="#A371F7" stroke-width="4.4" filter="url(#hlIcoSoftGlow)"/>
+      <circle cx="85" cy="26" r="3.1" fill="#D2A8FF"/>
+
+      <!-- 4. Mid-right tip node: GitHub Verified Push / Open PR (Green solid + inner dot) -->
+      <circle cx="76" cy="57" r="8.8" fill="#3FB950" stroke="#0D1117" stroke-width="2.8" filter="url(#hlIcoSoftGlow)"/>
+      <circle cx="76" cy="57" r="2.8" fill="#E6EDF3"/>
+    </g>
+    
+
+    <text x="342" y="128" class="t-mono" font-size="60" font-weight="800" letter-spacing="-2.2" fill="#1F2328">frisk</text>
+    <rect x="536" y="92" width="72" height="24" rx="12" fill="#FBEFFF" stroke="#8250DF" stroke-width="1.2"/>
+    <text x="572" y="108" text-anchor="middle" class="t-mono" font-size="11.5" font-weight="700" fill="#8250DF">v0.2.0</text>
+    <text x="345" y="152" class="t-mono" font-size="11.5" font-weight="700" letter-spacing="1.7" fill="#59636E">PRE-CLONE GIT QUARANTINE</text>
+
+    <text x="480" y="196" text-anchor="middle" class="t-sans" font-size="15.5" font-weight="600" fill="#32383F">Pat down every GitHub repo before your AI agent touches it.</text>
+
+    <!-- 3 GitHub-Semantic Verdict / Capability Pills -->
+    <g class="t-mono" font-size="10.5" font-weight="700">
+      <rect x="224" y="218" width="152" height="26" rx="13" fill="#DAFBE1" stroke="#1A7F37" stroke-width="1.1"/>
+      <circle cx="240" cy="231" r="3.6" fill="#1A7F37"/>
+      <text x="252" y="234.8" fill="#116329">GREEN · clean pass</text>
+
+      <rect x="388" y="218" width="184" height="26" rx="13" fill="#FBEFFF" stroke="#8250DF" stroke-width="1.1"/>
+      <circle cx="404" cy="231" r="3.6" fill="#8250DF"/>
+      <text x="416" y="234.8" fill="#6639BA">MCP + Hooks · &lt;2ms</text>
+
+      <rect x="584" y="218" width="154" height="26" rx="13" fill="#FFEBE9" stroke="#CF222E" stroke-width="1.1"/>
+      <circle cx="600" cy="231" r="3.6" fill="#CF222E"/>
+      <text x="612" y="234.8" fill="#A40E26">RED · zero-checkout</text>
+    </g>
+  </g>
+</svg>

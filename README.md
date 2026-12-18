@@ -1,18 +1,18 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/frisk-logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/frisk-logo-light.svg">
-  <img alt="frisk — Pre-clone Git quarantine for AI agents" src="docs/assets/frisk-logo-dark.svg" width="420">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/frisk-hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/frisk-hero-light.svg">
+  <img alt="frisk — Pre-clone Git quarantine for AI agents" src="docs/assets/frisk-hero-dark.svg" width="900">
 </picture>
 
-### **Pat down every GitHub repo before your AI agent touches it.**
+<br><br>
 
 [![CI](https://github.com/roothere/frisk/actions/workflows/ci.yml/badge.svg)](https://github.com/roothere/frisk/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/roothere/frisk?color=38bdf8)](https://github.com/roothere/frisk/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Rust 1.80+](https://img.shields.io/badge/Rust-1.80%2B-f97316.svg)](Cargo.toml)
-[![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8b5cf6.svg)](llms.txt)
+[![Release](https://img.shields.io/github/v/release/roothere/frisk?color=8957e5)](https://github.com/roothere/frisk/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-238636.svg)](LICENSE)
+[![Rust 1.80+](https://img.shields.io/badge/Rust-1.80%2B-1f6feb.svg)](Cargo.toml)
+[![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8957e5.svg)](llms.txt)
 
 <p>
   <a href="#try-it-in-5-seconds-offline">Offline Demo</a> ·
@@ -24,7 +24,7 @@
   <a href="#install--verify">Install</a>
 </p>
 
-<img src="docs/assets/frisk-demo.gif" alt="Real frisk demo: clean control passes GREEN in 0.22s, hostile lure blocked RED with 6 findings, and Claude Code PreToolUse hook denies git -c core.sshCommand RCE" width="880">
+<img src="docs/assets/frisk-demo.gif" alt="Real frisk demo: clean control passes GREEN in 0.24s, hostile lure blocked RED with 6 findings, and Claude Code PreToolUse hook denies git -c core.sshCommand RCE" width="900">
 
 <sub><i>100% real terminal output from <code>frisk demo --offline</code> and <code>frisk hook --harness claude</code> — zero LLM required.</i></sub>
 
