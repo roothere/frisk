@@ -207,6 +207,8 @@ pub fn evaluate_hook_payload(
 
 fn make_deny_outcome(reason: &str) -> HookOutcome {
     let out = json!({
+        "decision": "deny",
+        "reason": reason,
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
@@ -471,14 +473,24 @@ pub fn install_agent_hooks(
 
     let mut targets = Vec::new();
     if claude {
-        targets.push(("Claude Code", home.join(".claude").join("settings.json"), "Bash"));
+        targets.push((
+            "Claude Code",
+            home.join(".claude").join("settings.json"),
+            "PreToolUse",
+            "Bash",
+        ));
     }
     if gemini {
-        targets.push(("Gemini CLI", home.join(".gemini").join("settings.json"), "run_shell_command"));
+        targets.push((
+            "Gemini CLI",
+            home.join(".gemini").join("settings.json"),
+            "BeforeTool",
+            "run_shell_command",
+        ));
     }
 
     let mut log = Vec::new();
-    for (label, path, matcher) in targets {
+    for (label, path, event_name, matcher) in targets {
         let mut root: Value = if path.exists() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
@@ -495,10 +507,10 @@ pub fn install_agent_hooks(
         let pre_arr = hooks_obj
             .as_object_mut()
             .ok_or_else(|| anyhow!("hooks is not a JSON object"))?
-            .entry("PreToolUse")
+            .entry(event_name)
             .or_insert_with(|| json!([]))
             .as_array_mut()
-            .ok_or_else(|| anyhow!("hooks.PreToolUse is not an array"))?;
+            .ok_or_else(|| anyhow!("hooks.{event_name} is not an array"))?;
 
         let already_installed = pre_arr.iter().any(|entry| {
             entry
