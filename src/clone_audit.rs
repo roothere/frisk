@@ -1,11 +1,14 @@
 use crate::config;
 use crate::external;
-use crate::git::{self, ChangedFile, CommitInfo, RemoteInfo, TreeEntry};
+use crate::git::{self, CommitInfo, RemoteInfo, TreeEntry};
 use crate::scanner::{self, Finding, PayloadScanner, RiskLevel, Severity};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,14 +64,70 @@ impl Default for CloneAuditOptions {
     }
 }
 
-/// Performs a zero-checkout quarantine clone of `url` into an isolated temp directory
-/// (using partial-clone `--filter=blob:limit=4m` on remote hosts and fetching GitHub metadata
-/// in parallel), then batch-streams blobs via `git cat-file --batch`.
-/// ZERO files are ever written to the caller's target directory during audit.
+/// Resolves an existing local Git repository path (working tree or bare repo) for zero-copy
+/// read-only `--audit-only` inspection without cloning packfiles into a temp directory.
+fn resolve_existing_local_git_repo(raw_url: &str) -> Option<PathBuf> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let path_str = if let Some(rest) = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("FILE:///"))
+    {
+        // Windows `file:///C:/...` vs POSIX `file:///tmp/...`
+        #[cfg(windows)]
+        {
+            if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+                rest
+            } else {
+                return None;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = rest;
+            &trimmed[7..] // keep leading `/`
+        }
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+    let p = PathBuf::from(path_str);
+    if !p.is_dir() {
+        return None;
+    }
+    let is_git = p.join(".git").exists() || (p.join("HEAD").is_file() && p.join("objects").is_dir());
+    if is_git { Some(p) } else { None }
+}
+
+/// Performs a zero-checkout quarantine audit of `url`:
+/// - For existing local repositories (`--audit-only`), inspects `HEAD` directly read-only with
+///   hardened git flags (zero packfile copy, zero TempDir I/O).
+/// - For remote repositories, clones into an isolated temp directory (`--no-checkout --depth 1
+///   --filter=blob:limit=4m`) in parallel with GitHub API metadata lookup, then streams all
+///   blobs via ONE unified `git cat-file --batch` pipe and scans in parallel via `rayon`.
 pub fn audit_url(url: &str, opts: &CloneAuditOptions) -> Result<CloneAuditReport> {
     let start = Instant::now();
     let remote = git::parse_remote_url(url);
     let clone_url = remote.raw_url.clone();
+
+    if remote.is_local {
+        if let Some(local_repo) = resolve_existing_local_git_repo(&clone_url) {
+            if let Ok(report) = audit_quarantined_repo(
+                &local_repo,
+                url,
+                &remote,
+                opts,
+                None,
+                "not_applicable".into(),
+                start,
+            ) {
+                return Ok(report);
+            }
+        }
+    }
 
     let tmp = tempfile::tempdir()?;
     let quarantine_dir = tmp.path().join("quarantine");
@@ -90,7 +149,8 @@ pub fn audit_url(url: &str, opts: &CloneAuditOptions) -> Result<CloneAuditReport
 
 /// Audits `url` in `--no-checkout` quarantine and ONLY materializes a working tree into
 /// `dest` if the risk verdict is permitted (`Green`, or `Yellow` with `allow_yellow`, or `force`).
-/// Promotes the already-audited quarantine clone directly to `dest` with ZERO second network clone.
+/// Creates the hidden quarantine directory on the same volume as `dest` when possible so promoting
+/// quarantine -> `dest` is an instant O(1) atomic `fs::rename` with ZERO second clone.
 pub fn safe_clone(
     url: &str,
     dest: &Path,
@@ -115,8 +175,19 @@ pub fn safe_clone(
     let remote = git::parse_remote_url(url);
     let clone_url = remote.raw_url.clone();
 
-    let tmp = tempfile::tempdir()?;
-    let quarantine_dir = tmp.path().join("quarantine");
+    // Prefer same-filesystem temp dir so `fs::rename` promotes in <1ms even across drives (`E:\`).
+    let tmp = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .and_then(|parent| {
+            tempfile::Builder::new()
+                .prefix(".frisk-quarantine-")
+                .tempdir_in(parent)
+                .ok()
+        })
+        .map(Ok)
+        .unwrap_or_else(tempfile::tempdir)?;
+    let quarantine_dir = tmp.path().join("q");
 
     // Full shallow clone (no blob filter) so promoting quarantine -> dest needs ZERO network!
     let (clone_res, github_meta, github_meta_status) =
@@ -201,16 +272,7 @@ fn audit_quarantined_repo(
     github_meta_status: String,
     start: Instant,
 ) -> Result<CloneAuditReport> {
-    let (head_commit, tree_res) = std::thread::scope(|s| {
-        let head_h = s.spawn(|| git::head_commit_info(quarantine_dir));
-        let tree_res = git::ls_tree_head(quarantine_dir);
-        (head_h.join().ok().flatten(), tree_res)
-    });
-    let tree = tree_res?;
-    let head_sha = head_commit
-        .as_ref()
-        .map(|c| c.sha.clone())
-        .or_else(|| git::rev_parse(quarantine_dir, "HEAD").ok());
+    let tree = git::ls_tree_head(quarantine_dir)?;
 
     let custom_rules = config::load_custom_rules_cached();
     let mut findings = Vec::new();
@@ -281,48 +343,70 @@ fn audit_quarantined_repo(
         }
     }
 
-    // 2. Surface analysis across ALL tree entries (including gitlink submodules `160000`)
-    let all_files: Vec<ChangedFile> = tree
-        .iter()
-        .map(|e| ChangedFile {
-            status: "A".into(),
-            path: e.path.clone(),
-            old_path: None,
-            new_mode: Some(e.mode.clone()),
-        })
-        .collect();
+    // 2 + 3. Single-pass tree classification (normalizes `path_low` ONCE per entry instead of 4x,
+    //        and avoids cloning the entire tree into a temporary `Vec<ChangedFile>`):
+    //    - Surface checks (submodules, autoexec hooks, git hooks, AI configs, compiled/wasm binaries)
+    //    - Dependency manifest tracking (`deps_present`)
+    //    - Prioritized text selection with anti-padding rules:
+    //      * High-priority configs/hooks/AI/build/Unity Editor scripts (prio 0..=1): scanned up to 2 MiB!
+    //        (If > 2 MiB, emit OVERSIZED_HIGH_RISK_FILE so attackers can't pad past size limits.)
+    //      * Regular scripts/code (prio 2..=3): <= 256 KiB; extensionless files (shebang scripts): <= 64 KiB.
+    //    - Binary assets (up to 250 of ANY size >= 16 bytes, 4 KiB prefix read)
+    //    - Lockfiles & GitHub workflows (reusing the SAME single cat-file batch!)
+    const MAX_SCANNED_TEXT_FILES: usize = 250;
+    const MAX_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_HIGH_RISK_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_REGULAR_FILE_BYTES: u64 = 256 * 1024;
+    const MAX_EXTENSIONLESS_BYTES: u64 = 64 * 1024;
+    const MAX_SCANNED_ASSETS: usize = 250;
+    const ASSET_PREFIX_BYTES: usize = 4096;
 
     let mut ai_config_files: Vec<String> = Vec::new();
-    for cf in &all_files {
-        if cf.new_mode.as_deref() == Some("160000") {
+    let mut deps_set: BTreeSet<String> = BTreeSet::new();
+    let mut prioritized: Vec<(&TreeEntry, u8)> = Vec::new();
+    let mut symlinks: Vec<&TreeEntry> = Vec::new();
+    let mut selected_assets: Vec<&TreeEntry> = Vec::new();
+    let mut lockfile_entries: Vec<&TreeEntry> = Vec::new();
+    let mut workflow_entries: Vec<&TreeEntry> = Vec::new();
+
+    for e in &tree {
+        if e.mode == "160000" {
             findings.push(Finding {
                 layer: "surface".into(),
                 code: "SUBMODULE_POINTER_CHANGED".into(),
                 severity: Severity::Yellow,
                 title: format!(
                     "Git submodule gitlink present in repo: {}",
-                    scanner::sanitize_for_agent(&cf.path, 100)
+                    scanner::sanitize_for_agent(&e.path, 100)
                 ),
                 detail: "Submodule code lives in an external repository not audited here".into(),
-                file: Some(cf.path.clone()),
+                file: Some(e.path.clone()),
                 line: None,
                 snippet: None,
             });
             continue;
         }
-        let path_low = cf.path.to_lowercase().replace('\\', "/");
+
+        let path_low = scanner::normalize_path_lower(&e.path);
         let file_name = path_low.rsplit('/').next().unwrap_or(&path_low);
-        if scanner::is_autoexec_dev_hook(&path_low, file_name) {
+
+        if scanner::is_dep_manifest_name(file_name) {
+            deps_set.insert(e.path.clone());
+        }
+
+        let is_autoexec = scanner::is_autoexec_dev_hook(&path_low, file_name);
+        let is_ai = !is_autoexec && scanner::is_ai_instruction_file(&path_low, file_name);
+        if is_autoexec {
             findings.push(Finding {
                 layer: "surface".into(),
                 code: "DEV_AUTOEXEC_HOOK".into(),
                 severity: Severity::Red,
                 title: format!(
                     "Auto-execution dev hook present in repo: {}",
-                    scanner::sanitize_for_agent(&cf.path, 100)
+                    scanner::sanitize_for_agent(&e.path, 100)
                 ),
                 detail: "IDE/Git/direnv/.pth hook files can run commands automatically".into(),
-                file: Some(cf.path.clone()),
+                file: Some(e.path.clone()),
                 line: None,
                 snippet: None,
             });
@@ -333,15 +417,15 @@ fn audit_quarantined_repo(
                 severity: Severity::Yellow,
                 title: format!(
                     "Git hook script present in repo: {}",
-                    scanner::sanitize_for_agent(&cf.path, 100)
+                    scanner::sanitize_for_agent(&e.path, 100)
                 ),
                 detail: "Review hook script contents before committing in this repository".into(),
-                file: Some(cf.path.clone()),
+                file: Some(e.path.clone()),
                 line: None,
                 snippet: None,
             });
-        } else if scanner::is_ai_instruction_file(&path_low, file_name) {
-            ai_config_files.push(cf.path.clone());
+        } else if is_ai {
+            ai_config_files.push(e.path.clone());
         }
 
         if scanner::is_native_compiled_binary(&path_low) {
@@ -351,10 +435,10 @@ fn audit_quarantined_repo(
                 severity: Severity::Red,
                 title: format!(
                     "Compiled binary committed directly in repo: {}",
-                    scanner::sanitize_for_agent(&cf.path, 100)
+                    scanner::sanitize_for_agent(&e.path, 100)
                 ),
                 detail: "Opaque executables inside source repositories are a primary dropper vector".into(),
-                file: Some(cf.path.clone()),
+                file: Some(e.path.clone()),
                 line: None,
                 snippet: None,
             });
@@ -365,41 +449,15 @@ fn audit_quarantined_repo(
                 severity: Severity::Yellow,
                 title: format!(
                     "Bytecode/WebAssembly artifact committed in repo: {}",
-                    scanner::sanitize_for_agent(&cf.path, 100)
+                    scanner::sanitize_for_agent(&e.path, 100)
                 ),
                 detail: "Committed `.wasm`/`.pyc`/`.jar` artifact warrants review".into(),
-                file: Some(cf.path.clone()),
+                file: Some(e.path.clone()),
                 line: None,
                 snippet: None,
             });
         }
-    }
-    if !ai_config_files.is_empty() {
-        findings.push(scanner::make_grouped_ai_config_finding(
-            "AI_AGENT_CONFIG_PRESENT",
-            &ai_config_files,
-        ));
-    }
 
-    // 3. Prioritize text files with anti-padding rules:
-    //    - High-priority configs/hooks/AI/build/Unity Editor scripts (prio 0..=1): scanned up to 2 MiB!
-    //      (If > 2 MiB, emit OVERSIZED_HIGH_RISK_FILE so attackers can't pad past size limits.)
-    //    - Regular scripts/code (prio 2..=3): <= 256 KiB; extensionless files (shebang scripts): <= 64 KiB.
-    const MAX_SCANNED_TEXT_FILES: usize = 250;
-    const MAX_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
-    const MAX_HIGH_RISK_FILE_BYTES: u64 = 2 * 1024 * 1024;
-    const MAX_REGULAR_FILE_BYTES: u64 = 256 * 1024;
-    const MAX_EXTENSIONLESS_BYTES: u64 = 64 * 1024;
-    const MAX_SCANNED_ASSETS: usize = 250;
-    const ASSET_PREFIX_BYTES: usize = 4096;
-
-    let mut prioritized: Vec<(&TreeEntry, u8)> = Vec::new();
-    let mut symlinks: Vec<&TreeEntry> = Vec::new();
-
-    for e in &tree {
-        if e.mode == "160000" {
-            continue;
-        }
         if e.mode == "120000" {
             symlinks.push(e);
             continue;
@@ -408,7 +466,24 @@ fn audit_quarantined_repo(
             continue;
         }
 
-        let prio = priority_for_path(&e.path);
+        if e.size <= external::MAX_EXTERNAL_BLOB_BYTES as u64 {
+            if external::is_lockfile_path(&e.path) {
+                lockfile_entries.push(e);
+            } else if opts.run_external && external::is_workflow_path(&e.path) {
+                workflow_entries.push(e);
+            }
+        }
+
+        if e.size >= 16
+            && selected_assets.len() < MAX_SCANNED_ASSETS
+            && scanner::is_checkable_asset_ext(&e.path)
+        {
+            selected_assets.push(e);
+            continue;
+        }
+
+        let is_build_ci = scanner::is_build_or_ci_surface(&path_low, file_name);
+        let prio = priority_for_normalized(&path_low, file_name, is_autoexec, is_ai, is_build_ci);
         if prio <= 1 {
             if e.size <= MAX_HIGH_RISK_FILE_BYTES {
                 prioritized.push((e, prio));
@@ -428,12 +503,21 @@ fn audit_quarantined_repo(
                     snippet: None,
                 });
             }
-        } else if e.size <= MAX_REGULAR_FILE_BYTES && is_scannable_text_path(&e.path) {
+        } else if e.size <= MAX_REGULAR_FILE_BYTES
+            && is_scannable_text_normalized(&path_low, is_autoexec, is_ai, is_build_ci)
+        {
             prioritized.push((e, prio));
-        } else if e.size <= MAX_EXTENSIONLESS_BYTES && is_extensionless_candidate(&e.path) {
+        } else if e.size <= MAX_EXTENSIONLESS_BYTES && is_extensionless_name(file_name) {
             prioritized.push((e, 2));
         }
     }
+    if !ai_config_files.is_empty() {
+        findings.push(scanner::make_grouped_ai_config_finding(
+            "AI_AGENT_CONFIG_PRESENT",
+            &ai_config_files,
+        ));
+    }
+
     prioritized.sort_by_key(|(e, prio)| (*prio, e.size));
 
     let total_scannable_files = prioritized.len();
@@ -452,51 +536,116 @@ fn audit_quarantined_repo(
         selected_text.push(entry);
     }
 
-    // Select up to 250 binary assets of ANY size >= 16 bytes (we only read the first 4 KiB!)
-    let selected_assets: Vec<&TreeEntry> = tree
+    // Build ONE deduplicated request list for `git cat-file --batch`:
+    //   idx 0 = "HEAD" commit object (replaces separate `git log -1` subprocess!)
+    //   idx 1.. = unique OIDs across selected_text, symlinks, lockfiles, workflows,
+    //             AND inline assets when `selected_assets.len() <= 32` (1 subprocess total!)
+    let inline_assets = selected_assets.len() <= 32;
+    let mut unique_reqs: Vec<(&str, usize, bool)> = Vec::with_capacity(
+        1 + selected_text.len()
+            + symlinks.len()
+            + lockfile_entries.len()
+            + workflow_entries.len()
+            + if inline_assets { selected_assets.len() } else { 0 },
+    );
+    unique_reqs.push(("HEAD", 64 * 1024, false));
+    let mut oid_to_slot: HashMap<&str, usize> = HashMap::with_capacity(selected_text.len() + 32);
+
+    fn add_oid<'a>(
+        unique_reqs: &mut Vec<(&'a str, usize, bool)>,
+        oid_to_slot: &mut HashMap<&'a str, usize>,
+        oid: &'a str,
+        max_bytes: usize,
+    ) -> usize {
+        if let Some(&slot) = oid_to_slot.get(oid) {
+            if max_bytes > unique_reqs[slot].1 {
+                unique_reqs[slot].1 = max_bytes;
+            }
+            slot
+        } else {
+            let slot = unique_reqs.len();
+            unique_reqs.push((oid, max_bytes, false));
+            oid_to_slot.insert(oid, slot);
+            slot
+        }
+    }
+
+    let text_slots: Vec<(&str, usize)> = selected_text
         .iter()
-        .filter(|e| {
-            e.mode != "160000"
-                && e.mode != "120000"
-                && e.size >= 16
-                && scanner::is_checkable_asset_ext(&e.path)
+        .map(|e| {
+            (
+                e.path.as_str(),
+                add_oid(
+                    &mut unique_reqs,
+                    &mut oid_to_slot,
+                    e.oid.as_str(),
+                    MAX_HIGH_RISK_FILE_BYTES as usize,
+                ),
+            )
         })
-        .take(MAX_SCANNED_ASSETS)
+        .collect();
+    let sym_slots: Vec<(&str, usize)> = symlinks
+        .iter()
+        .map(|e| {
+            (
+                e.path.as_str(),
+                add_oid(&mut unique_reqs, &mut oid_to_slot, e.oid.as_str(), 4096),
+            )
+        })
+        .collect();
+    let lock_slots: Vec<(&str, usize)> = lockfile_entries
+        .iter()
+        .map(|e| {
+            (
+                e.path.as_str(),
+                add_oid(
+                    &mut unique_reqs,
+                    &mut oid_to_slot,
+                    e.oid.as_str(),
+                    external::MAX_EXTERNAL_BLOB_BYTES,
+                ),
+            )
+        })
+        .collect();
+    let wf_slots: Vec<(&str, usize)> = workflow_entries
+        .iter()
+        .map(|e| {
+            (
+                e.path.as_str(),
+                add_oid(
+                    &mut unique_reqs,
+                    &mut oid_to_slot,
+                    e.oid.as_str(),
+                    external::MAX_EXTERNAL_BLOB_BYTES,
+                ),
+            )
+        })
         .collect();
 
-    let text_count = selected_text.len();
-    let mut text_and_sym_oids: Vec<&str> = Vec::with_capacity(text_count + symlinks.len());
-    for e in &selected_text {
-        text_and_sym_oids.push(e.oid.as_str());
-    }
-    for e in &symlinks {
-        text_and_sym_oids.push(e.oid.as_str());
+    let inline_asset_start = unique_reqs.len();
+    if inline_assets {
+        for e in &selected_assets {
+            unique_reqs.push((e.oid.as_str(), ASSET_PREFIX_BYTES, true));
+        }
     }
 
-    let asset_oids: Vec<&str> = selected_assets.iter().map(|e| e.oid.as_str()).collect();
+    let asset_oids: Vec<&str> = if inline_assets {
+        Vec::new()
+    } else {
+        selected_assets.iter().map(|e| e.oid.as_str()).collect()
+    };
 
-    // 4. Run text+symlink batch, all-size 4 KiB asset prefix batch, zero-network lockfile URL
-    //    hijack scan, and optional external scanners (`zizmor` + native OSV.dev) ALL IN PARALLEL!
-    let (
-        scanned_files,
-        scanned_assets,
-        payload_findings,
-        symlink_findings,
-        asset_findings,
-        lock_url_findings,
-        ext_findings,
-    ) = std::thread::scope(|s| {
-        let ext_handle = if opts.run_external && !tree.is_empty() {
-            Some(s.spawn(|| external::run_external_scanners_from_tree(quarantine_dir, &tree)))
-        } else {
-            None
-        };
-        let lock_url_handle =
-            s.spawn(|| external::scan_lockfile_untrusted_urls_from_tree(quarantine_dir, &tree));
-        let asset_handle = s.spawn(|| {
-            let mut scanned_a = 0usize;
-            let mut asset_f = Vec::new();
-            if !asset_oids.is_empty() {
+    // 4. Phase A: Drain the unified `cat-file --batch` (and parallel asset prefix batch ONLY if >32 assets).
+    let mut loaded_blobs: Vec<Option<Vec<u8>>> = vec![None; inline_asset_start];
+    let mut head_commit: Option<CommitInfo> = None;
+    let mut inline_scanned_assets = 0usize;
+    let mut inline_asset_findings: Vec<Finding> = Vec::new();
+
+    let (bg_scanned_assets, bg_asset_findings) = std::thread::scope(|s| {
+        let asset_handle = if !asset_oids.is_empty() {
+            Some(s.spawn(|| {
+                let mut scanned_a = 0usize;
+                let mut asset_f = Vec::new();
                 let _ = git::cat_file_batch_prefix_each(
                     quarantine_dir,
                     &asset_oids,
@@ -510,51 +659,137 @@ fn audit_quarantined_repo(
                         }
                     },
                 );
+                (scanned_a, asset_f)
+            }))
+        } else {
+            None
+        };
+
+        let _ = git::cat_file_batch_mixed(quarantine_dir, &unique_reqs, |idx, oid, otype, bytes| {
+            if idx == 0 {
+                if otype == "commit" {
+                    head_commit = git::parse_cat_file_commit(oid, bytes);
+                }
+            } else if idx < inline_asset_start {
+                loaded_blobs[idx] = Some(bytes.to_vec());
+            } else {
+                inline_scanned_assets += 1;
+                let asset_idx = idx - inline_asset_start;
+                if let Some(f) =
+                    scanner::inspect_asset_bytes(&selected_assets[asset_idx].path, bytes)
+                {
+                    inline_asset_findings.push(f);
+                }
             }
-            (scanned_a, asset_f)
         });
 
-        let mut ps = PayloadScanner::new(&custom_rules);
-        let mut scanned_files = 0usize;
-        let mut sym_findings = Vec::new();
+        asset_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+    });
 
-        if !text_and_sym_oids.is_empty() {
-            let _ = git::cat_file_batch_each(
-                quarantine_dir,
-                &text_and_sym_oids,
-                MAX_HIGH_RISK_FILE_BYTES as usize,
-                |idx, bytes| {
-                    if idx < text_count {
-                        if bytes.iter().take(512).any(|&b| b == 0) {
-                            return;
-                        }
-                        scanned_files += 1;
-                        let text = String::from_utf8_lossy(bytes);
-                        ps.scan_file_text(&selected_text[idx].path, &text);
-                    } else {
-                        let sym = symlinks[idx - text_count];
-                        if let Some(f) = scanner::inspect_symlink_target(&sym.path, bytes) {
-                            sym_findings.push(f);
+    let scanned_assets = bg_scanned_assets + inline_scanned_assets;
+    let mut asset_findings = bg_asset_findings;
+    asset_findings.extend(inline_asset_findings);
+
+    let head_sha = head_commit
+        .as_ref()
+        .map(|c| c.sha.clone())
+        .or_else(|| git::rev_parse(quarantine_dir, "HEAD").ok());
+
+    // Build zero-copy slices for lockfiles & workflows
+    let lock_blobs: Vec<(&str, &[u8])> = lock_slots
+        .iter()
+        .filter_map(|&(p, slot)| loaded_blobs[slot].as_deref().map(|b| (p, b)))
+        .collect();
+    let wf_blobs: Vec<(&str, &[u8])> = wf_slots
+        .iter()
+        .filter_map(|&(p, slot)| loaded_blobs[slot].as_deref().map(|b| (p, b)))
+        .collect();
+
+    // 5. Phase B: Run parallel CPU scanning (`rayon` over text blobs), lockfile URL checks,
+    //    symlink checks, and external scanners (`zizmor` + OSV.dev) concurrently!
+    let (scanned_files, payload_findings, symlink_findings, lock_url_findings, ext_findings) =
+        std::thread::scope(|s| {
+            let ext_handle = if opts.run_external && (!wf_blobs.is_empty() || !lock_blobs.is_empty())
+            {
+                Some(s.spawn(|| external::run_external_scanners_from_blobs(&wf_blobs, &lock_blobs)))
+            } else {
+                None
+            };
+
+            let lock_url_handle = if !lock_blobs.is_empty() {
+                Some(s.spawn(|| external::scan_lockfile_untrusted_urls_blobs(&lock_blobs)))
+            } else {
+                None
+            };
+
+            // Symlink checks (microseconds in memory)
+            let mut sym_findings = Vec::new();
+            for &(path, slot) in &sym_slots {
+                if let Some(bytes) = loaded_blobs[slot].as_deref() {
+                    if let Some(f) = scanner::inspect_symlink_target(path, bytes) {
+                        sym_findings.push(f);
+                    }
+                }
+            }
+
+            // Engage Rayon multi-core text scanning ONLY when workload justifies thread-pool init
+            // (>= 16 files and >= 512 KiB); smaller repos scan sequentially in <1ms without pool overhead!
+            let (scanned_files, payload_findings) =
+                if text_slots.len() >= 16 && budgeted_bytes >= 512 * 1024 {
+                let (cnt, findings_vec) = text_slots
+                    .par_iter()
+                    .fold(
+                        || (0usize, PayloadScanner::new(&custom_rules)),
+                        |(mut cnt, mut ps), &(path, slot)| {
+                            if let Some(bytes) = loaded_blobs[slot].as_deref() {
+                                if !bytes.iter().take(512).any(|&b| b == 0) {
+                                    cnt += 1;
+                                    let text = String::from_utf8_lossy(bytes);
+                                    ps.scan_file_text(path, &text);
+                                }
+                            }
+                            (cnt, ps)
+                        },
+                    )
+                    .map(|(cnt, ps)| (cnt, ps.finish()))
+                    .reduce(
+                        || (0usize, Vec::new()),
+                        |(c1, mut f1), (c2, f2)| {
+                            f1.extend(f2);
+                            (c1 + c2, f1)
+                        },
+                    );
+                (cnt, findings_vec)
+            } else {
+                let mut ps = PayloadScanner::new(&custom_rules);
+                let mut cnt = 0usize;
+                for &(path, slot) in &text_slots {
+                    if let Some(bytes) = loaded_blobs[slot].as_deref() {
+                        if !bytes.iter().take(512).any(|&b| b == 0) {
+                            cnt += 1;
+                            let text = String::from_utf8_lossy(bytes);
+                            ps.scan_file_text(path, &text);
                         }
                     }
-                },
-            );
-        }
+                }
+                (cnt, ps.finish())
+            };
 
-        let (scanned_assets, asset_findings) = asset_handle.join().unwrap_or_default();
-        let lock_url_findings = lock_url_handle.join().unwrap_or_default();
-        let ext_findings = ext_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            let lock_url_findings = lock_url_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let ext_findings = ext_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
-        (
-            scanned_files,
-            scanned_assets,
-            ps.finish(),
-            sym_findings,
-            asset_findings,
-            lock_url_findings,
-            ext_findings,
-        )
-    });
+            (
+                scanned_files,
+                payload_findings,
+                sym_findings,
+                lock_url_findings,
+                ext_findings,
+            )
+        });
 
     if hit_cap {
         let skipped = total_scannable_files.saturating_sub(scanned_files);
@@ -582,7 +817,7 @@ fn audit_quarantined_repo(
 
     findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
     let risk = scanner::grade_risk(&findings);
-    let deps_present = scanner::detect_dep_manifests(&all_files);
+    let deps_present: Vec<String> = deps_set.into_iter().collect();
 
     Ok(CloneAuditReport {
         url: raw_url.to_string(),
@@ -605,12 +840,18 @@ fn audit_quarantined_repo(
     })
 }
 
+fn github_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(4))
+            .build()
+    })
+}
+
 fn fetch_github_meta(owner: &str, repo: &str) -> Option<GithubRepoMeta> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}");
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(4))
-        .build();
-    let mut req = agent
+    let mut req = github_http_agent()
         .get(&url)
         .set("User-Agent", "frisk-supply-chain-scanner")
         .set("Accept", "application/vnd.github+json");
@@ -673,12 +914,16 @@ fn fetch_github_meta(owner: &str, repo: &str) -> Option<GithubRepoMeta> {
     })
 }
 
-fn priority_for_path(path: &str) -> u8 {
-    let low = path.to_lowercase().replace('\\', "/");
-    let name = low.rsplit('/').next().unwrap_or(&low);
-    if scanner::is_autoexec_dev_hook(&low, name) || scanner::is_ai_instruction_file(&low, name) {
+fn priority_for_normalized(
+    low: &str,
+    _name: &str,
+    is_autoexec: bool,
+    is_ai: bool,
+    is_build_ci: bool,
+) -> u8 {
+    if is_autoexec || is_ai {
         0
-    } else if scanner::is_build_or_ci_surface(&low, name)
+    } else if is_build_ci
         || (low.ends_with(".cs") && (low.contains("/editor/") || low.starts_with("editor/")))
     {
         1
@@ -699,9 +944,7 @@ fn priority_for_path(path: &str) -> u8 {
     }
 }
 
-fn is_extensionless_candidate(path: &str) -> bool {
-    let low = path.to_ascii_lowercase().replace('\\', "/");
-    let name = low.rsplit('/').next().unwrap_or(&low);
+fn is_extensionless_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains('.')
         && !matches!(
@@ -710,13 +953,13 @@ fn is_extensionless_candidate(path: &str) -> bool {
         )
 }
 
-fn is_scannable_text_path(path: &str) -> bool {
-    let low = path.to_lowercase().replace('\\', "/");
-    let name = low.rsplit('/').next().unwrap_or(&low);
-    if scanner::is_autoexec_dev_hook(&low, name)
-        || scanner::is_ai_instruction_file(&low, name)
-        || scanner::is_build_or_ci_surface(&low, name)
-    {
+fn is_scannable_text_normalized(
+    low: &str,
+    is_autoexec: bool,
+    is_ai: bool,
+    is_build_ci: bool,
+) -> bool {
+    if is_autoexec || is_ai || is_build_ci {
         return true;
     }
     [

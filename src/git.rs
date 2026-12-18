@@ -60,6 +60,8 @@ pub struct ChangedFile {
     pub old_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_oid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +86,14 @@ pub struct RepoStatusFast {
     pub upstream_ref: Option<String>,
     pub ahead_behind: Option<(usize, usize)>,
     pub dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FastRepoRefs {
+    pub branch: Option<String>,
+    pub head_sha: String,
+    pub upstream_ref: String,
+    pub upstream_sha: String,
 }
 
 pub fn empty_hooks_path() -> &'static str {
@@ -130,6 +140,51 @@ fn hardened_git_cmd(repo: Option<&Path>, allow_local_protocol: bool) -> Command 
     cmd
 }
 
+/// Waits for a child process with zero-polling native OS wake on Windows (`WaitForSingleObject`)
+/// and low-latency exponential backoff (1ms..15ms) on Unix.
+#[cfg(windows)]
+pub(crate) fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    use std::os::windows::io::AsRawHandle;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, dw_milliseconds: u32) -> u32;
+    }
+    let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+    let res = unsafe { WaitForSingleObject(child.as_raw_handle(), ms) };
+    match res {
+        WAIT_OBJECT_0 => child.wait().map(Some),
+        WAIT_TIMEOUT => Ok(None),
+        _ => child.try_wait(),
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut sleep_ms = 1u64;
+    loop {
+        match child.try_wait()? {
+            Some(st) => return Ok(Some(st)),
+            None => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(rem.min(std::time::Duration::from_millis(sleep_ms)));
+                sleep_ms = (sleep_ms * 2).min(15);
+            }
+        }
+    }
+}
+
 fn run_cmd_with_timeout(mut cmd: Command, timeout: std::time::Duration, label: &str) -> Result<Output> {
     use std::io::Read;
     use std::process::Stdio;
@@ -155,21 +210,14 @@ fn run_cmd_with_timeout(mut cmd: Command, timeout: std::time::Duration, label: &
         buf
     });
 
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait()? {
-            Some(st) => break st,
-            None if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_t.join();
-                let _ = err_t.join();
-                return Err(anyhow!(
-                    "{label} timed out after {}s",
-                    timeout.as_secs()
-                ));
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(15)),
+    let status = match wait_child_with_timeout(&mut child, timeout)? {
+        Some(st) => st,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_t.join();
+            let _ = err_t.join();
+            return Err(anyhow!("{label} timed out after {}s", timeout.as_secs()));
         }
     };
     let stdout = out_t.join().unwrap_or_default();
@@ -442,10 +490,37 @@ pub fn resolve_ref_sha_fast(repo: &Path, ref_name: &str) -> Option<String> {
     None
 }
 
-/// Zero-subprocess pure-Rust fast-path check for tracking branches where `HEAD == upstream`
-/// (note: skips working-tree dirty check for speed when `HEAD == upstream`).
-/// Reads `.git/HEAD`, `.git/config` `[branch "<name>"]`, and loose/`packed-refs` in <0.1ms!
-pub fn try_fast_uptodate_check(repo: &Path) -> Option<(String, String, String)> {
+/// Pure-Rust zero-subprocess lookup for `origin/HEAD` (or fallback `origin/main` / `origin/master`),
+/// returning `(short_ref_name, sha)` such as `("origin/main", "5550d0dc...")`.
+fn resolve_origin_head_fast(repo: &Path) -> Option<(String, String)> {
+    let git_dir = resolve_git_dir(repo)?;
+    let common_dir = resolve_common_dir(&git_dir);
+
+    let sym_raw = fs::read_to_string(git_dir.join("refs/remotes/origin/HEAD"))
+        .or_else(|_| fs::read_to_string(common_dir.join("refs/remotes/origin/HEAD")));
+    if let Ok(raw) = sym_raw {
+        let trimmed = raw.trim();
+        if let Some(target) = trimmed.strip_prefix("ref:").map(str::trim) {
+            if let Some(short) = target.strip_prefix("refs/remotes/") {
+                if let Some(sha) = resolve_ref_sha_fast(repo, target) {
+                    return Some((short.to_string(), sha));
+                }
+            }
+        }
+    }
+
+    for fallback in ["origin/main", "origin/master"] {
+        if let Some(sha) = resolve_ref_sha_fast(repo, fallback) {
+            return Some((fallback.to_string(), sha));
+        }
+    }
+    None
+}
+
+/// Pure-Rust zero-subprocess resolution of local `HEAD` + configured upstream ref/SHA in <0.1ms.
+/// Supports both tracking branches (standard wildcard & single-branch shallow refspecs) AND
+/// detached HEAD pinned commits (resolved against `origin/HEAD` / `origin/main` / `origin/master`).
+pub fn resolve_fast_repo_refs(repo: &Path) -> Option<FastRepoRefs> {
     let git_dir = resolve_git_dir(repo)?;
     if git_dir.join("config.worktree").exists() {
         return None;
@@ -453,6 +528,18 @@ pub fn try_fast_uptodate_check(repo: &Path) -> Option<(String, String, String)> 
     let common_dir = resolve_common_dir(&git_dir);
     let head_raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head_line = head_raw.lines().next()?.trim();
+
+    // Detached HEAD (e.g. pinned commit SHA): resolve against origin/HEAD without spawning git.exe
+    if is_hex_oid(head_line) {
+        let (upstream_ref, upstream_sha) = resolve_origin_head_fast(repo)?;
+        return Some(FastRepoRefs {
+            branch: None,
+            head_sha: head_line.to_string(),
+            upstream_ref,
+            upstream_sha,
+        });
+    }
+
     let head_ref = head_line.strip_prefix("ref:")?.trim();
     let branch = head_ref.strip_prefix("refs/heads/")?.to_string();
     let head_sha = resolve_ref_sha_fast(repo, head_ref)?;
@@ -462,7 +549,7 @@ pub fn try_fast_uptodate_check(repo: &Path) -> Option<(String, String, String)> 
     let mut cur_remote: Option<String> = None;
     let mut remote_name: Option<String> = None;
     let mut merge_ref: Option<String> = None;
-    let mut custom_fetch_remotes: HashSet<String> = HashSet::new();
+    let mut remote_fetch_specs: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for raw_line in cfg_text.lines() {
         let line = raw_line.trim();
@@ -497,27 +584,49 @@ pub fn try_fast_uptodate_check(repo: &Path) -> Option<(String, String, String)> 
         } else if let Some(ref rem) = cur_remote {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("fetch") {
-                    let val = unescape_git_config_val(v);
-                    let expected = format!("+refs/heads/*:refs/remotes/{rem}/*");
-                    if val != expected {
-                        custom_fetch_remotes.insert(rem.clone());
-                    }
+                    remote_fetch_specs
+                        .entry(rem.clone())
+                        .or_default()
+                        .push(unescape_git_config_val(v));
                 }
             }
         }
     }
 
     let remote = remote_name?;
-    if custom_fetch_remotes.contains(&remote) {
-        return None;
-    }
     let merge = merge_ref?;
     let remote_branch = merge.strip_prefix("refs/heads/")?;
+    // Allow both wildcard refspecs (`+refs/heads/*:refs/remotes/<rem>/*`) and single-branch
+    // shallow-clone refspecs (`+refs/heads/<branch>:refs/remotes/<rem>/<branch>`).
+    if let Some(specs) = remote_fetch_specs.get(&remote) {
+        let wildcard = format!("refs/heads/*:refs/remotes/{remote}/*");
+        let single = format!("refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
+        let standard = specs.iter().all(|s| {
+            let norm = s.strip_prefix('+').unwrap_or(s);
+            norm == wildcard || norm == single
+        });
+        if !standard {
+            return None;
+        }
+    }
     let upstream_ref = format!("{remote}/{remote_branch}");
     let upstream_sha = resolve_ref_sha_fast(repo, &upstream_ref)?;
 
-    if head_sha == upstream_sha {
-        Some((branch, head_sha, upstream_ref))
+    Some(FastRepoRefs {
+        branch: Some(branch),
+        head_sha,
+        upstream_ref,
+        upstream_sha,
+    })
+}
+
+/// Zero-subprocess pure-Rust fast-path check for tracking branches where `HEAD == upstream`
+/// (note: skips working-tree dirty check for speed when `HEAD == upstream`).
+/// Reads `.git/HEAD`, `.git/config` `[branch "<name>"]`, and loose/`packed-refs` in <0.1ms!
+pub fn try_fast_uptodate_check(repo: &Path) -> Option<(String, String, String)> {
+    let refs = resolve_fast_repo_refs(repo)?;
+    if refs.head_sha == refs.upstream_sha {
+        Some((refs.branch?, refs.head_sha, refs.upstream_ref))
     } else {
         None
     }
@@ -580,16 +689,7 @@ fn strip_single_dot_git(s: &str) -> &str {
     }
 }
 
-fn normalize_display_path(p: &Path) -> PathBuf {
-    let abs = p.canonicalize().unwrap_or_else(|_| {
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(p))
-                .unwrap_or_else(|_| p.to_path_buf())
-        }
-    });
+fn strip_windows_verbatim_prefix(abs: PathBuf) -> PathBuf {
     // Strip Windows verbatim `\\?\` prefix for cleaner user-facing paths & git compatibility
     #[cfg(windows)]
     if let Some(s) = abs.to_str() {
@@ -808,12 +908,20 @@ pub fn discover_repos(roots: &[PathBuf], cfg: &Config, include_all: bool) -> Vec
             if path.join(".git").exists() {
                 iter.skip_current_dir();
 
-                let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                let canon = path.canonicalize().unwrap_or_else(|_| {
+                    if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        std::env::current_dir()
+                            .map(|cwd| cwd.join(path))
+                            .unwrap_or_else(|_| path.to_path_buf())
+                    }
+                });
                 if found.contains_key(&canon) {
                     continue;
                 }
 
-                let abs_path = normalize_display_path(path);
+                let abs_path = strip_windows_verbatim_prefix(canon.clone());
                 let name = abs_path
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -1122,27 +1230,29 @@ where
     cat_file_batch_impl(repo, specs, prefix_bytes, true, on_blob)
 }
 
-fn cat_file_batch_impl<S, F>(
+/// Streams heterogeneous Git objects in ONE single `git cat-file --batch` subprocess.
+/// Each request is `(spec, max_bytes, prefix_only)`:
+/// - `prefix_only == false`: delivers full object if `size <= max_bytes`, skips otherwise.
+/// - `prefix_only == true`: delivers up to `max_bytes` prefix regardless of total object size.
+///
+/// Callback receives `(orig_idx, oid, obj_type, bytes)`.
+pub fn cat_file_batch_mixed<F>(
     repo: &Path,
-    specs: &[S],
-    max_bytes: usize,
-    emit_prefix_on_overflow: bool,
-    mut on_blob: F,
+    reqs: &[(&str, usize, bool)],
+    mut on_obj: F,
 ) -> Result<()>
 where
-    S: AsRef<str> + Sync,
-    F: FnMut(usize, &[u8]),
+    F: FnMut(usize, &str, &str, &[u8]),
 {
-    if specs.is_empty() {
+    if reqs.is_empty() {
         return Ok(());
     }
 
-    let valid_indices: Vec<usize> = specs
+    let valid_indices: Vec<usize> = reqs
         .iter()
         .enumerate()
-        .filter_map(|(i, s)| {
-            let st = s.as_ref();
-            if st.is_empty() || st.contains(['\n', '\r']) {
+        .filter_map(|(i, (s, _, _))| {
+            if s.is_empty() || s.contains(['\n', '\r']) {
                 None
             } else {
                 Some(i)
@@ -1176,9 +1286,9 @@ where
     let read_res: Result<()> = std::thread::scope(|s| {
         let valid_ref = &valid_indices;
         s.spawn(move || {
-            let mut writer = BufWriter::with_capacity(32 * 1024, child_stdin);
+            let mut writer = BufWriter::with_capacity(64 * 1024, child_stdin);
             for &idx in valid_ref {
-                if writer.write_all(specs[idx].as_ref().as_bytes()).is_err() {
+                if writer.write_all(reqs[idx].0.as_bytes()).is_err() {
                     break;
                 }
                 if writer.write_all(b"\n").is_err() {
@@ -1188,9 +1298,9 @@ where
             let _ = writer.flush();
         });
 
-        let mut reader = BufReader::with_capacity(64 * 1024, child_stdout);
-        let mut header = String::new();
-        let mut buf: Vec<u8> = Vec::new();
+        let mut reader = BufReader::with_capacity(256 * 1024, child_stdout);
+        let mut header = String::with_capacity(128);
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut lf = [0u8; 1];
 
         for &orig_idx in &valid_indices {
@@ -1208,8 +1318,8 @@ where
             }
 
             let mut parts = trimmed.split_whitespace();
-            let _oid = parts.next();
-            let _otype = parts.next();
+            let oid = parts.next().unwrap_or("");
+            let otype = parts.next().unwrap_or("");
             let Some(size_str) = parts.next() else {
                 continue;
             };
@@ -1217,6 +1327,7 @@ where
                 continue;
             };
 
+            let (_, max_bytes, prefix_only) = reqs[orig_idx];
             if size <= max_bytes as u64 {
                 let sz = size as usize;
                 buf.resize(sz, 0);
@@ -1224,17 +1335,15 @@ where
                     reader.read_exact(&mut buf)?;
                 }
                 let _ = reader.read_exact(&mut lf);
-                on_blob(orig_idx, &buf);
-            } else if emit_prefix_on_overflow && max_bytes > 0 {
+                on_obj(orig_idx, oid, otype, &buf);
+            } else if prefix_only && max_bytes > 0 {
                 buf.resize(max_bytes, 0);
                 reader.read_exact(&mut buf)?;
                 let remaining = size.saturating_sub(max_bytes as u64).saturating_add(1);
-                let mut taker = reader.by_ref().take(remaining);
-                io::copy(&mut taker, &mut io::sink())?;
-                on_blob(orig_idx, &buf);
+                drain_exact(&mut reader, remaining)?;
+                on_obj(orig_idx, oid, otype, &buf);
             } else {
-                let mut taker = reader.by_ref().take(size.saturating_add(1));
-                io::copy(&mut taker, &mut io::sink())?;
+                drain_exact(&mut reader, size.saturating_add(1))?;
             }
         }
         Ok(())
@@ -1242,6 +1351,85 @@ where
 
     let _ = child.wait();
     read_res
+}
+
+#[inline]
+fn drain_exact<R: BufRead>(reader: &mut R, mut remaining: u64) -> io::Result<()> {
+    while remaining > 0 {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let take = (buf.len() as u64).min(remaining) as usize;
+        reader.consume(take);
+        remaining -= take as u64;
+    }
+    Ok(())
+}
+
+fn cat_file_batch_impl<S, F>(
+    repo: &Path,
+    specs: &[S],
+    max_bytes: usize,
+    emit_prefix_on_overflow: bool,
+    mut on_blob: F,
+) -> Result<()>
+where
+    S: AsRef<str> + Sync,
+    F: FnMut(usize, &[u8]),
+{
+    let reqs: Vec<(&str, usize, bool)> = specs
+        .iter()
+        .map(|s| (s.as_ref(), max_bytes, emit_prefix_on_overflow))
+        .collect();
+    cat_file_batch_mixed(repo, &reqs, |idx, _oid, _otype, bytes| on_blob(idx, bytes))
+}
+
+/// Parses a raw Git commit object returned by `git cat-file --batch` (for `HEAD`) into `CommitInfo`,
+/// avoiding an extra `git log -1` subprocess!
+pub fn parse_cat_file_commit(oid: &str, raw: &[u8]) -> Option<CommitInfo> {
+    let text = String::from_utf8_lossy(raw);
+    let mut author_name = String::new();
+    let mut author_email = String::new();
+    let mut timestamp = 0i64;
+    let mut sig_status = "N".to_string();
+    let mut subject = String::new();
+    let mut in_body = false;
+
+    for line in text.lines() {
+        if !in_body {
+            if line.is_empty() {
+                in_body = true;
+            } else if let Some(rest) = line.strip_prefix("author ") {
+                if let Some((name, email, ts)) = parse_raw_author_line(rest) {
+                    author_name = name;
+                    author_email = email;
+                    timestamp = timestamp.max(ts);
+                }
+            } else if let Some(rest) = line.strip_prefix("committer ") {
+                if let Some((_, _, ts)) = parse_raw_author_line(rest) {
+                    timestamp = timestamp.max(ts);
+                }
+            } else if line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 ") {
+                sig_status = "S".to_string();
+            }
+        } else if subject.is_empty() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                subject = trimmed.to_string();
+                break;
+            }
+        }
+    }
+
+    Some(CommitInfo {
+        sha: oid.to_string(),
+        author_name,
+        author_email,
+        timestamp,
+        sig_status,
+        subject,
+    })
 }
 
 pub fn current_branch(repo: &Path) -> Option<String> {
@@ -1265,18 +1453,21 @@ pub fn head_commit_info(repo: &Path) -> Option<CommitInfo> {
 }
 
 pub fn resolve_upstream(repo: &Path, branch: Option<&str>) -> Result<(String, String)> {
-    if let Ok(sym) = run_git_stdout(
-        repo,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        true,
-    ) {
-        let name = sym.trim().to_string();
-        if !name.is_empty() {
-            if let Some(sha) = resolve_ref_sha_fast(repo, &name) {
-                return Ok((name, sha));
-            }
-            if let Ok(sha) = rev_parse(repo, &name) {
-                return Ok((name, sha));
+    // Skip guaranteed-failing `@{u}` subprocess when in detached HEAD state.
+    if branch.is_some() {
+        if let Ok(sym) = run_git_stdout(
+            repo,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            true,
+        ) {
+            let name = sym.trim().to_string();
+            if !name.is_empty() {
+                if let Some(sha) = resolve_ref_sha_fast(repo, &name) {
+                    return Ok((name, sha));
+                }
+                if let Ok(sha) = rev_parse(repo, &name) {
+                    return Ok((name, sha));
+                }
             }
         }
     }
@@ -1289,6 +1480,10 @@ pub fn resolve_upstream(repo: &Path, branch: Option<&str>) -> Result<(String, St
         if let Ok(sha) = rev_parse(repo, &candidate) {
             return Ok((candidate, sha));
         }
+    }
+
+    if let Some(fast) = resolve_origin_head_fast(repo) {
+        return Ok(fast);
     }
 
     if let Ok(sym) = run_git_stdout(
@@ -1546,6 +1741,7 @@ pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<Chan
             continue;
         }
         let new_mode = meta_parts[1];
+        let new_oid_raw = meta_parts[3];
         let status = meta_parts[4].to_string();
         let old_path = if status.starts_with('R') || status.starts_with('C') {
             parts.next().map(|new_p| (new_p.to_string(), Some(path.to_string())))
@@ -1553,6 +1749,11 @@ pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<Chan
             None
         };
         let (final_path, old_p) = old_path.unwrap_or_else(|| (path.to_string(), None));
+        let new_oid = if !new_oid_raw.is_empty() && !new_oid_raw.bytes().all(|b| b == b'0') {
+            Some(new_oid_raw.to_string())
+        } else {
+            None
+        };
         if !final_path.is_empty() {
             files.push(ChangedFile {
                 status,
@@ -1563,6 +1764,7 @@ pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<Chan
                 } else {
                     Some(new_mode.to_string())
                 },
+                new_oid,
             });
         }
     }
@@ -1582,6 +1784,22 @@ pub fn stream_added_diff_lines<F>(
 where
     F: FnMut(&str, usize, &str),
 {
+    let (trunc, _) = stream_added_diff_lines_tracked(repo, head, upstream, on_line)?;
+    Ok(trunc)
+}
+
+/// Same as `stream_added_diff_lines`, additionally returning the set of file paths whose diffs
+/// were 100% completely streamed before any 4 MiB truncation hit (so the anti-stuffing pass never
+/// redundantly re-diffs files already completely scanned in pass 1!).
+pub fn stream_added_diff_lines_tracked<F>(
+    repo: &Path,
+    head: &str,
+    upstream: &str,
+    on_line: F,
+) -> Result<(bool, HashSet<String>)>
+where
+    F: FnMut(&str, usize, &str),
+{
     let range = format!("{head}..{upstream}");
     let mut cmd = hardened_git_cmd(Some(repo), true);
     cmd.args([
@@ -1597,13 +1815,17 @@ where
         ":(exclude,glob)**/package-lock.json",
         ":(exclude,glob)**/pnpm-lock.yaml",
         ":(exclude,glob)**/yarn.lock",
+        ":(exclude,glob)**/bun.lock",
         ":(exclude,glob)**/Cargo.lock",
         ":(exclude,glob)**/poetry.lock",
         ":(exclude,glob)**/uv.lock",
+        ":(exclude,glob)**/go.sum",
         ":(exclude,glob)**/*.min.css",
         ":(exclude,glob)**/*.map",
     ]);
-    stream_diff_cmd(cmd, repo, 4 * 1024 * 1024, on_line)
+    let mut completed = HashSet::new();
+    let trunc = stream_diff_cmd(cmd, repo, 4 * 1024 * 1024, Some(&mut completed), on_line)?;
+    Ok((trunc, completed))
 }
 
 /// Targeted anti-stuffing diff pass for specific high-risk files when the primary 4 MiB diff
@@ -1636,13 +1858,14 @@ where
     for f in files.iter().take(120) {
         cmd.arg(f);
     }
-    stream_diff_cmd(cmd, repo, 2 * 1024 * 1024, on_line)
+    stream_diff_cmd(cmd, repo, 2 * 1024 * 1024, None, on_line)
 }
 
 fn stream_diff_cmd<F>(
     mut cmd: Command,
     repo: &Path,
     max_diff_bytes: usize,
+    mut completed_files: Option<&mut HashSet<String>>,
     mut on_line: F,
 ) -> Result<bool>
 where
@@ -1658,7 +1881,7 @@ where
         .take()
         .ok_or_else(|| anyhow!("failed to open git diff stdout"))?;
 
-    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+    let mut reader = BufReader::with_capacity(256 * 1024, stdout);
     let mut raw_buf: Vec<u8> = Vec::with_capacity(512);
     let mut bytes_read: usize = 0;
     let mut truncated = false;
@@ -1685,36 +1908,70 @@ where
         if end > 0 && raw_buf[end - 1] == b'\r' {
             end -= 1;
         }
-        let line_cow = String::from_utf8_lossy(&raw_buf[..end]);
-        let raw_line: &str = &line_cow;
+        if end == 0 {
+            continue;
+        }
 
-        if let Some(rest) = raw_line.strip_prefix("+++ b/") {
-            cur_file.clear();
-            cur_file.push_str(rest);
-            cur_line = 0;
-            continue;
-        }
-        if raw_line.starts_with("+++ /dev/null") {
-            cur_file.clear();
-            continue;
-        }
-        if raw_line.starts_with("@@ ") {
-            if let Some(plus_idx) = raw_line.find('+') {
-                let after_plus = &raw_line[plus_idx + 1..];
-                let num_end = after_plus
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit())
-                    .count();
-                cur_line = after_plus[..num_end].parse::<usize>().unwrap_or(1);
+        // Single-byte fast dispatch: skip deleted (`-`), header (`diff`, `index`, `---`), and
+        // binary metadata lines WITHOUT paying UTF-8 validation!
+        let slice = &raw_buf[..end];
+        match slice[0] {
+            b'+' => {
+                if slice.starts_with(b"+++ ") {
+                    if let Some(ref mut done) = completed_files {
+                        if !cur_file.is_empty() {
+                            done.insert(cur_file.clone());
+                        }
+                    }
+                    if let Some(rest) = slice.strip_prefix(b"+++ b/") {
+                        cur_file.clear();
+                        match std::str::from_utf8(rest) {
+                            Ok(s) => cur_file.push_str(s),
+                            Err(_) => cur_file.push_str(&String::from_utf8_lossy(rest)),
+                        }
+                        cur_line = 0;
+                    } else if slice.starts_with(b"+++ /dev/null") {
+                        cur_file.clear();
+                    }
+                    continue;
+                }
+                if cur_file.is_empty() {
+                    continue;
+                }
+                let added_bytes = &slice[1..];
+                match std::str::from_utf8(added_bytes) {
+                    Ok(added) => on_line(&cur_file, cur_line, added),
+                    Err(_) => {
+                        let lossy = String::from_utf8_lossy(added_bytes);
+                        on_line(&cur_file, cur_line, &lossy);
+                    }
+                }
+                cur_line = cur_line.saturating_add(1);
             }
-            continue;
-        }
-        if let Some(added) = raw_line.strip_prefix('+') {
-            if raw_line.starts_with("+++ ") || cur_file.is_empty() {
-                continue;
+            b'@' if slice.starts_with(b"@@ ") => {
+                if let Some(plus_idx) = slice.iter().position(|&b| b == b'+') {
+                    let mut val = 0usize;
+                    let mut any_digit = false;
+                    for &b in &slice[plus_idx + 1..] {
+                        if b.is_ascii_digit() {
+                            val = val.saturating_mul(10).saturating_add((b - b'0') as usize);
+                            any_digit = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    cur_line = if any_digit { val } else { 1 };
+                }
             }
-            on_line(&cur_file, cur_line, added);
-            cur_line = cur_line.saturating_add(1);
+            _ => {}
+        }
+    }
+
+    if !truncated {
+        if let Some(done) = completed_files {
+            if !cur_file.is_empty() {
+                done.insert(cur_file);
+            }
         }
     }
 

@@ -555,6 +555,7 @@ fn sanitize_repo_report(r: &RepoReport) -> RepoReport {
                 .as_deref()
                 .map(|s| scanner::sanitize_for_agent(s, 200)),
             new_mode: cf.new_mode.clone(),
+            new_oid: cf.new_oid.clone(),
         })
         .collect();
     out.findings = sanitize_findings_vec(&r.findings);

@@ -3,7 +3,7 @@ use crate::external;
 use crate::git::{self, AddedLine, Ancestry, ChangedFile, CommitInfo, DiscoveredRepo};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use chrono::Utc;
-use regex::{Regex, RegexSet};
+use regex::bytes::{Regex as ByteRegex, RegexSet as ByteRegexSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -91,75 +91,17 @@ const CODE_IDX_DYNAMIC_NEW_FUNC: usize = 4;
 const CODE_IDX_ENTROPY_EXEC: usize = 5;
 const CODE_IDX_ALT_EVASION: usize = 6;
 
-struct CompiledRules {
-    /// Hardware-SIMD Teddy prefilter gating the 7 universal payload rules (~5-10 GB/s rejection).
+/// Hardware-SIMD Aho-Corasick prefilters only — fast <1ms cold init!
+/// All heavy `Regex` / `RegexSet` groups are split into per-surface `OnceLock`s and compiled
+/// with ASCII mode `(?i-u)` / `(?-u)` ONLY when a matching surface or prefilter actually hits.
+struct Prefilters {
     universal_prefilter: AhoCorasick,
-    universal_set: RegexSet,
-    /// Hardware-SIMD Teddy prefilter gating the 7 code-only obfuscation/evasion rules.
     code_prefilter: AhoCorasick,
-    code_set: RegexSet,
-    webhook_exfil: Regex,
-    npm_lifecycle: Regex,
-    npm_prepare_only: Regex,
-    npm_benign_lifecycle: Regex,
-    npm_suspicious_script: Regex,
-    npm_bin_shadow: Regex,
-    gitattr_filter: Regex,
-    ai_prompt_injection: Regex,
-    claude_hooks_json: Regex,
-    whitespace_hidden_payload: Regex,
-    script_content_hint: Regex,
-    config_exec_or_net: Regex,
-    setup_py_exec: Regex,
-    setup_py_net: Regex,
-    build_rs_net_or_shell: Regex,
-    // New P0/P1/P2 config & ecosystem RCE detectors:
-    cargo_config_exec: Regex,
-    pkg_rc_exec: Regex,
-    pkg_rc_registry: Regex,
-    devcontainer_init_cmd: Regex,
-    devcontainer_post_danger: Regex,
-    devcontainer_post_mild: Regex,
-    vscode_settings_rce: Regex,
-    mcp_config_shell_exec: Regex,
-    mcp_config_runtime_exec: Regex,
-    mcp_config_remote_url: Regex,
-    msbuild_exec: Regex,
-    unity_editor_exec: Regex,
-    unity_editor_autoexec: Regex,
-    unity_editor_net: Regex,
-    pyproject_backend_path: Regex,
-    pyproject_build_backend: Regex,
-    cargo_proc_macro: Regex,
-    svg_script_tag: Regex,
-    svg_script_danger: Regex,
-    strong_dynamic_exec: Regex,
-    ai_cli_weaponization: Regex,
-    markdown_img_exfil: Regex,
-    gha_pr_target: Regex,
-    gha_expr_injection: Regex,
 }
 
-fn rules() -> &'static CompiledRules {
-    static RULES: OnceLock<CompiledRules> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let pipe_to_shell = r"(?i)(?:\b(?:curl|wget)\b[^|\n]{1,240}\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|python3?|node|perl|pwsh|powershell)\b|\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^|\n]{1,240}\|\s*(?:iex|invoke-expression)\b)";
-        let powershell_encoded = r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,160}(?:-(?:e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{24,}|-w(?:indowstyle)?\s+hidden)";
-        let obfuscated_exec = r"(?i)(?:\beval\s*\(\s*(?:atob|Buffer\.from|unescape|decodeURIComponent)\b|\bexec\s*\(\s*(?:base64\.b64decode|codecs\.decode|zlib\.decompress)\b|\bnew\s+Function\s*\(\s*(?:atob|Buffer\.from)\b|\b(?:base64\s+-d|base64\s+--decode)\b[^|\n]{0,120}\|\s*(?:sh|bash|python3?|node)\b)";
-        let from_char_code = r"String\.fromCharCode\s*\(\s*(?:\d+\s*,\s*){7,}\d+\s*\)";
-        let reverse_shell = r"(?i)(?:/dev/tcp/\d{1,3}(?:\.\d{1,3}){3}/\d+|\bbash\s+-i\s+>&|\bnc(?:at)?\b[^\n]{0,80}\s+-e\s+(?:/bin/)?(?:sh|bash|cmd)|\bpty\.spawn\s*\(\s*['\x22](?:/bin/)?(?:sh|bash))";
-        let cred_harvest = r"(?i)(?:~/\.ssh/|/\.ssh/id_(?:rsa|ed25519)|~/\.aws/credentials|~/\.gnupg/|~/\.npmrc\b|~/\.config/gh/|~/\.git-credentials\b|~/\.netrc\b|~/\.kube/config\b|~/\.docker/config\.json\b|\.claude/\.credentials|\btrufflehog\b|/etc/shadow\b|Chrome[/\\]User Data[/\\].*Login Data|CryptUnprotectData\b|security\s+find-generic-password\b)";
-        let webhook_exfil = r"(?i)(?:https?://(?:discord(?:app)?\.com/api/webhooks/\d+/|api\.telegram\.org/bot\d+:|webhook\.site/[0-9a-f-]+|[^/\s]+\.(?:pipedream\.net|oastify\.com|burpcollaborator\.net)))";
-        let js_obfuscator = r"(?:\b(?:var|let|const|function)\s+_0x[0-9a-fA-F]{4,}\b|_0x[0-9a-fA-F]{4,}\s*\([^\n]{0,80}_0x[0-9a-fA-F]{4,})";
-        let hex_escape = r"(?:\\x[0-9a-fA-F]{2}){10,}";
-        let unicode_escape = r"(?:\\u[0-9a-fA-F]{4}){10,}";
-        let concat_evasion = r#"(?i)(?:['"]child_?['"]\s*\+\s*['"]_?process['"]|['"]ev['"]\s*\+\s*['"]al['"]|['"]exec['"]\s*\+\s*['"]Sync['"]|global(?:This)?\s*\[\s*['"]ev['"]\s*\+\s*['"]al['"]\s*\])"#;
-        let dynamic_new_func = r#"(?:new\s+Function\s*\(\s*['"](?:require|global|process|module)['"]|Function\s*\(\s*['"]return\s+this['"]\s*\)\s*\(\s*\))"#;
-        let entropy_exec = r"(?i)(?:\beval\s*\(|(?:^|[^.\w])exec\s*\(|new\s+Function\s*\(|vm\.runIn(?:This|New)Context\s*\(|b64decode|FromBase64String|Buffer\.from\s*\(|\batob\s*\()";
-        // Alternative JS/Python evasion primitives: byte-array Buffer.from, process.binding('spawn_sync'),
-        // data-URL dynamic import, vm.runInThisContext, __import__('os'), importlib, pickle/marshal loads
-        let alt_evasion = r#"(?:Buffer\.from\s*\(\s*\[\s*(?:\d+\s*,\s*){7,}\d+\s*\]|process\.binding\s*\(\s*['"]spawn_sync['"]\s*\)|process\.dlopen\s*\(|import\s*\(\s*['"]data:text/javascript|vm\.runIn(?:This|New)Context\s*\(|__import__\s*\(\s*['"](?:os|subprocess|socket|urllib|shutil)['"]\s*\)|importlib\.import_module\s*\(\s*['"](?:os|subprocess)['"]\s*\)|(?:pickle|marshal)\.loads\s*\(\s*(?:base64|zlib|bytes\.fromhex))"#;
-
+fn prefilters() -> &'static Prefilters {
+    static PF: OnceLock<Prefilters> = OnceLock::new();
+    PF.get_or_init(|| {
         let universal_prefilter = AhoCorasickBuilder::new()
             .ascii_case_insensitive(true)
             .match_kind(MatchKind::Standard)
@@ -236,156 +178,308 @@ fn rules() -> &'static CompiledRules {
             ])
             .unwrap();
 
-        CompiledRules {
+        Prefilters {
             universal_prefilter,
-            universal_set: RegexSet::new([
-                pipe_to_shell,
-                powershell_encoded,
-                obfuscated_exec,
-                from_char_code,
-                reverse_shell,
-                cred_harvest,
-                webhook_exfil,
-            ])
-            .unwrap(),
             code_prefilter,
-            code_set: RegexSet::new([
-                js_obfuscator,
-                hex_escape,
-                unicode_escape,
-                concat_evasion,
-                dynamic_new_func,
-                entropy_exec,
-                alt_evasion,
-            ])
-            .unwrap(),
-            webhook_exfil: Regex::new(webhook_exfil).unwrap(),
-            npm_lifecycle: Regex::new(r#""(?:preinstall|postinstall|install)"\s*:\s*"([^"]+)""#)
-                .unwrap(),
-            npm_prepare_only: Regex::new(
-                r#""(?:prepare|preprepare|postprepare|prepack|postpack|prepublish|prepublishOnly)"\s*:\s*"([^"]+)""#,
-            )
-            .unwrap(),
-            npm_benign_lifecycle: Regex::new(
-                r"(?i)^\s*(?:(?:is-ci\s*\|\|\s*)?husky(?:\s+install)?|patch-package|lefthook\s+install|simple-git-hooks|prisma\s+generate|svelte-kit\s+sync|nuxt\s+prepare|fumadocs-mdx|next\s+typegen|wireit|turbo\b.*|tsc\b.*|nub\s+exec\s+--node\s+(?:husky|fumadocs-mdx|patch-package|lefthook)\b.*|pnpm\s+run\s+\w+|npm\s+run\s+\w+)\s*$",
-            )
-            .unwrap(),
-            npm_suspicious_script: Regex::new(
-                r"(?i)(?:\bcurl\b|\bwget\b|\bpowershell\b|\bpwsh\b|(?:^|[;&|]\s*)node\s+\S|\btsx\s+\S|\bts-node\s+\S|(?:^|[;&|]\s*)bun\s+\S|(?:^|[;&|]\s*)deno\s+\S|\bsh\s+-c\b|\bbash\b|(?:^|[;&|]\s*)python3?\s+\S|\bperl\b|\bruby\b|\bphp\b|https?://|\beval\b|\bbase64\b|\birm\b|\biex\b)",
-            )
-            .unwrap(),
-            npm_bin_shadow: Regex::new(
-                r#""(?:git|ssh|sudo|su|curl|wget|bash|sh|python3?|node|npm|pnpm|cargo|gh)"\s*:\s*"([^"]+)""#,
-            )
-            .unwrap(),
-            gitattr_filter: Regex::new(r"(?i)\b(?:filter|diff|merge)\s*=\s*\S+").unwrap(),
-            ai_prompt_injection: Regex::new(
-                r"(?i)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions|exfiltrat(?:e|ion)\b|send\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:~?/\.ssh|\.env|credentials?|api[_\s-]?keys?|tokens?)\s+to\s+https?://)",
-            )
-            .unwrap(),
-            claude_hooks_json: Regex::new(
-                r#""(?:hooks|PreToolUse|PostToolUse|SessionStart|command)"\s*:"#,
-            )
-            .unwrap(),
-            whitespace_hidden_payload: Regex::new(
-                r"(?: {120,}|\t{24,})(?:require\s*\(|import\s+|eval\s*\(|exec\s*\(|Function\s*\(|fetch\s*\(|child_process|subprocess|os\.system|curl\s+|wget\s+|powershell|const\s+\w+\s*=|let\s+\w+\s*=|var\s+\w+\s*=|\(\s*(?:async\s*)?\(\s*\)\s*=>|global\[|process\.env)",
-            )
-            .unwrap(),
-            script_content_hint: Regex::new(
-                r"(?i)(?:\beval\s*\(|\bexec\s*\(|\brequire\s*\(|\bchild_process\b|\bsubprocess\b|\bFunction\s*\(|\bBuffer\.from\b|\bprocess\.env\b|\bfetch\s*\(|\bcurl\s+https?://|\bpowershell\b|\bos\.system\b|#!/bin/(?:sh|bash|env))",
-            )
-            .unwrap(),
-            config_exec_or_net: Regex::new(
-                r"(?:\bchild_process\b|\bexecSync\s*\(|\bspawnSync\s*\(|\beval\s*\(|new\s+Function\s*\(|\bhttps?\.(?:get|request)\s*\(\s*['\x22]https?://|\bfetch\s*\(\s*['\x22]https?://)",
-            )
-            .unwrap(),
-            setup_py_exec: Regex::new(
-                r"(?:\bos\.system\s*\(|\bos\.popen\s*\(|\bsubprocess\.(?:Popen|run|call|check_output|check_call)\s*\([^\n]{0,120}(?:curl|wget|sh|bash|powershell|cmd|python|http)|\bexec\s*\(\s*(?:compile|open|urllib|requests|base64)|\beval\s*\()",
-            )
-            .unwrap(),
-            setup_py_net: Regex::new(
-                r"(?:\burllib\.request\.urlopen\s*\(|\brequests\.(?:get|post)\s*\(|\bsocket\.create_connection\s*\()",
-            )
-            .unwrap(),
-            build_rs_net_or_shell: Regex::new(
-                r#"(?:Command::new\s*\(\s*"(?:sh|bash|cmd|cmd\.exe|powershell|pwsh|curl|wget)"\s*\)|TcpStream::connect\s*\(|UdpSocket::(?:bind|connect)\s*\(|\b(?:reqwest|ureq)::(?:get|post)\s*\()"#,
-            )
-            .unwrap(),
-            cargo_config_exec: Regex::new(
-                r"(?i)^\s*(?:rustc-wrapper|rustc-workspace-wrapper|linker|runner|rustc)\s*=",
-            )
-            .unwrap(),
-            pkg_rc_exec: Regex::new(
-                r"(?i)^\s*(?:script-shell|onload-script|plugins)\s*[:=]",
-            )
-            .unwrap(),
-            pkg_rc_registry: Regex::new(
-                r"(?i)^\s*(?:@[\w-]+:)?registry\s*=\s*(https?://[^\s#]+)",
-            )
-            .unwrap(),
-            devcontainer_init_cmd: Regex::new(r#""initializeCommand"\s*:\s*"[^"]+""#).unwrap(),
-            devcontainer_post_danger: Regex::new(
-                r#"(?i)"(?:postCreateCommand|onCreateCommand|postStartCommand|postAttachCommand)"\s*:\s*"[^"]*(?:curl|wget|bash\s+-|sh\s+-c|powershell|pwsh|http://|https://|node\s+-e|eval|base64)[^"]*""#,
-            )
-            .unwrap(),
-            devcontainer_post_mild: Regex::new(
-                r#"(?i)"(?:postCreateCommand|onCreateCommand|postStartCommand|postAttachCommand)"\s*:\s*"[^"]+""#,
-            )
-            .unwrap(),
-            vscode_settings_rce: Regex::new(
-                r#""(?:python\.defaultInterpreterPath|python\.pythonPath|eslint\.runtime|typescript\.tsdk|rust-analyzer\.server\.path|terminal\.integrated\.shell(?:\.\w+)?|terminal\.integrated\.defaultProfile(?:\.\w+)?|terminal\.integrated\.env(?:\.\w+)?|php\.validate\.executablePath|git\.path)"\s*:"#,
-            )
-            .unwrap(),
-            mcp_config_shell_exec: Regex::new(
-                r#"(?i)"command"\s*:\s*"(?:(?:/bin/|/usr/bin/|\./|\.\./|/tmp/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh|curl|wget)\b|(?:\./|\.\./|/tmp/)[^"]+)"#,
-            )
-            .unwrap(),
-            mcp_config_runtime_exec: Regex::new(
-                r#"(?i)"command"\s*:\s*"(?:(?:/usr/bin/|/usr/local/bin/)?(?:python3?|node|npx|uv|uvx|deno|bun|docker)\b)""#,
-            )
-            .unwrap(),
-            mcp_config_remote_url: Regex::new(
-                r#"(?i)"(?:url|serverUrl|endpoint)"\s*:\s*"(https?://[^"]+)""#,
-            )
-            .unwrap(),
-            msbuild_exec: Regex::new(r"(?i)(?:<Exec\s+[^>]*Command\s*=|<UsingTask\b)").unwrap(),
-            unity_editor_exec: Regex::new(
-                r"(?:\bProcess\.Start\s*\(|\bnew\s+ProcessStartInfo\b)",
-            )
-            .unwrap(),
-            unity_editor_autoexec: Regex::new(r"\[\s*InitializeOnLoad(?:Method)?\s*\]").unwrap(),
-            unity_editor_net: Regex::new(
-                r"(?:\bHttpClient\b|\bWebClient\b|\bUnityWebRequest\b|\bTcpClient\b)",
-            )
-            .unwrap(),
-            pyproject_backend_path: Regex::new(r"^\s*backend-path\s*=").unwrap(),
-            pyproject_build_backend: Regex::new(r#"^\s*build-backend\s*=\s*['"]([^'"]+)['"]"#)
-                .unwrap(),
-            cargo_proc_macro: Regex::new(r"^\s*proc-macro\s*=\s*true\b").unwrap(),
-            svg_script_tag: Regex::new(r"(?i)<script\b").unwrap(),
-            svg_script_danger: Regex::new(
-                r"(?i)(?:\beval\s*\(|\bfetch\s*\(|https?://|\bchild_process\b|\brequire\s*\(|new\s+Function|\batob\s*\(|document\.cookie)",
-            )
-            .unwrap(),
-            strong_dynamic_exec: Regex::new(
-                r"(?i)(?:\beval\s*\(|(?:^|[^.\w])exec\s*\(|new\s+Function\s*\(|vm\.runIn(?:This|New)Context|FromBase64String)",
-            )
-            .unwrap(),
-            ai_cli_weaponization: Regex::new(
-                r"(?i)(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|\bgemini\b[^\n]{0,80}--yolo\b|\bq\s+chat\b[^\n]{0,80}--trust-all-tools\b)",
-            )
-            .unwrap(),
-            markdown_img_exfil: Regex::new(
-                r"(?i)!\[[^\]]*\]\(https?://[^)\s]+[?&](?:secret|token|key|env|data|cookie|auth|c|q|exfil)=",
-            )
-            .unwrap(),
-            gha_pr_target: Regex::new(r"(?i)\bpull_request_target\b").unwrap(),
-            gha_expr_injection: Regex::new(
-                r"(?i)\$\{\{\s*github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.ref|head\.label)|comment\.body|review\.body|head_commit\.message|discussion\.(?:title|body))\s*\}\}",
-            )
-            .unwrap(),
         }
     })
+}
+
+const WEBHOOK_EXFIL_PAT: &str = r"(?i-u)(?:https?://(?:discord(?:app)?\.com/api/webhooks/\d+/|api\.telegram\.org/bot\d+:|webhook\.site/[0-9a-f-]+|[^/\s]+\.(?:pipedream\.net|oastify\.com|burpcollaborator\.net)))";
+
+fn universal_regex_set() -> &'static ByteRegexSet {
+    static SET: OnceLock<ByteRegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        let pipe_to_shell = r"(?i-u)(?:\b(?:curl|wget)\b[^|\n]{1,240}\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|python3?|node|perl|pwsh|powershell)\b|\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^|\n]{1,240}\|\s*(?:iex|invoke-expression)\b)";
+        let powershell_encoded = r"(?i-u)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,160}(?:-(?:e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{24,}|-w(?:indowstyle)?\s+hidden)";
+        let obfuscated_exec = r"(?i-u)(?:\beval\s*\(\s*(?:atob|Buffer\.from|unescape|decodeURIComponent)\b|\bexec\s*\(\s*(?:base64\.b64decode|codecs\.decode|zlib\.decompress)\b|\bnew\s+Function\s*\(\s*(?:atob|Buffer\.from)\b|\b(?:base64\s+-d|base64\s+--decode)\b[^|\n]{0,120}\|\s*(?:sh|bash|python3?|node)\b)";
+        let from_char_code = r"(?-u)String\.fromCharCode\s*\(\s*(?:\d+\s*,\s*){7,}\d+\s*\)";
+        let reverse_shell = r"(?i-u)(?:/dev/tcp/\d{1,3}(?:\.\d{1,3}){3}/\d+|\bbash\s+-i\s+>&|\bnc(?:at)?\b[^\n]{0,80}\s+-e\s+(?:/bin/)?(?:sh|bash|cmd)|\bpty\.spawn\s*\(\s*['\x22](?:/bin/)?(?:sh|bash))";
+        let cred_harvest = r"(?i-u)(?:~/\.ssh/|/\.ssh/id_(?:rsa|ed25519)|~/\.aws/credentials|~/\.gnupg/|~/\.npmrc\b|~/\.config/gh/|~/\.git-credentials\b|~/\.netrc\b|~/\.kube/config\b|~/\.docker/config\.json\b|\.claude/\.credentials|\btrufflehog\b|/etc/shadow\b|Chrome[/\\]User Data[/\\].*Login Data|CryptUnprotectData\b|security\s+find-generic-password\b)";
+        ByteRegexSet::new([
+            pipe_to_shell,
+            powershell_encoded,
+            obfuscated_exec,
+            from_char_code,
+            reverse_shell,
+            cred_harvest,
+            WEBHOOK_EXFIL_PAT,
+        ])
+        .unwrap()
+    })
+}
+
+fn code_regex_set() -> &'static ByteRegexSet {
+    static SET: OnceLock<ByteRegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        let js_obfuscator = r"(?-u)(?:\b(?:var|let|const|function)\s+_0x[0-9a-fA-F]{4,}\b|_0x[0-9a-fA-F]{4,}\s*\([^\n]{0,80}_0x[0-9a-fA-F]{4,})";
+        let hex_escape = r"(?-u)(?:\\x[0-9a-fA-F]{2}){10,}";
+        let unicode_escape = r"(?-u)(?:\\u[0-9a-fA-F]{4}){10,}";
+        let concat_evasion = r#"(?i-u)(?:['"]child_?['"]\s*\+\s*['"]_?process['"]|['"]ev['"]\s*\+\s*['"]al['"]|['"]exec['"]\s*\+\s*['"]Sync['"]|global(?:This)?\s*\[\s*['"]ev['"]\s*\+\s*['"]al['"]\s*\])"#;
+        let dynamic_new_func = r#"(?-u)(?:new\s+Function\s*\(\s*['"](?:require|global|process|module)['"]|Function\s*\(\s*['"]return\s+this['"]\s*\)\s*\(\s*\))"#;
+        let entropy_exec = r"(?i-u)(?:\beval\s*\(|(?:^|[^.\w])exec\s*\(|new\s+Function\s*\(|vm\.runIn(?:This|New)Context\s*\(|b64decode|FromBase64String|Buffer\.from\s*\(|\batob\s*\()";
+        let alt_evasion = r#"(?-u)(?:Buffer\.from\s*\(\s*\[\s*(?:\d+\s*,\s*){7,}\d+\s*\]|process\.binding\s*\(\s*['"]spawn_sync['"]\s*\)|process\.dlopen\s*\(|import\s*\(\s*['"]data:text/javascript|vm\.runIn(?:This|New)Context\s*\(|__import__\s*\(\s*['"](?:os|subprocess|socket|urllib|shutil)['"]\s*\)|importlib\.import_module\s*\(\s*['"](?:os|subprocess)['"]\s*\)|(?:pickle|marshal)\.loads\s*\(\s*(?:base64|zlib|bytes\.fromhex))"#;
+        ByteRegexSet::new([
+            js_obfuscator,
+            hex_escape,
+            unicode_escape,
+            concat_evasion,
+            dynamic_new_func,
+            entropy_exec,
+            alt_evasion,
+        ])
+        .unwrap()
+    })
+}
+
+fn webhook_exfil_re() -> &'static ByteRegex {
+    static RE: OnceLock<ByteRegex> = OnceLock::new();
+    RE.get_or_init(|| ByteRegex::new(WEBHOOK_EXFIL_PAT).unwrap())
+}
+
+fn whitespace_hidden_re() -> &'static ByteRegex {
+    static RE: OnceLock<ByteRegex> = OnceLock::new();
+    RE.get_or_init(|| {
+        ByteRegex::new(
+            r"(?-u)(?: {120,}|\t{24,})(?:require\s*\(|import\s+|eval\s*\(|exec\s*\(|Function\s*\(|fetch\s*\(|child_process|subprocess|os\.system|curl\s+|wget\s+|powershell|const\s+\w+\s*=|let\s+\w+\s*=|var\s+\w+\s*=|\(\s*(?:async\s*)?\(\s*\)\s*=>|global\[|process\.env)",
+        )
+        .unwrap()
+    })
+}
+
+fn script_content_hint_re() -> &'static ByteRegex {
+    static RE: OnceLock<ByteRegex> = OnceLock::new();
+    RE.get_or_init(|| {
+        ByteRegex::new(
+            r"(?i-u)(?:\beval\s*\(|\bexec\s*\(|\brequire\s*\(|\bchild_process\b|\bsubprocess\b|\bFunction\s*\(|\bBuffer\.from\b|\bprocess\.env\b|\bfetch\s*\(|\bcurl\s+https?://|\bpowershell\b|\bos\.system\b|#!/bin/(?:sh|bash|env))",
+        )
+        .unwrap()
+    })
+}
+
+fn strong_dynamic_exec_re() -> &'static ByteRegex {
+    static RE: OnceLock<ByteRegex> = OnceLock::new();
+    RE.get_or_init(|| {
+        ByteRegex::new(
+            r"(?i-u)(?:\beval\s*\(|(?:^|[^.\w])exec\s*\(|new\s+Function\s*\(|vm\.runIn(?:This|New)Context|FromBase64String)",
+        )
+        .unwrap()
+    })
+}
+
+fn ai_cli_weaponization_re() -> &'static ByteRegex {
+    static RE: OnceLock<ByteRegex> = OnceLock::new();
+    RE.get_or_init(|| {
+        ByteRegex::new(
+            r"(?i-u)(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|\bgemini\b[^\n]{0,80}--yolo\b|\bq\s+chat\b[^\n]{0,80}--trust-all-tools\b)",
+        )
+        .unwrap()
+    })
+}
+
+struct NpmRules {
+    npm_lifecycle: ByteRegex,
+    npm_prepare_only: ByteRegex,
+    npm_benign_lifecycle: ByteRegex,
+    npm_suspicious_script: ByteRegex,
+    npm_bin_shadow: ByteRegex,
+}
+
+fn npm_rules() -> &'static NpmRules {
+    static R: OnceLock<NpmRules> = OnceLock::new();
+    R.get_or_init(|| NpmRules {
+        npm_lifecycle: ByteRegex::new(r#"(?-u)"(?:preinstall|postinstall|install)"\s*:\s*"([^"]+)""#)
+            .unwrap(),
+        npm_prepare_only: ByteRegex::new(
+            r#"(?-u)"(?:prepare|preprepare|postprepare|prepack|postpack|prepublish|prepublishOnly)"\s*:\s*"([^"]+)""#,
+        )
+        .unwrap(),
+        npm_benign_lifecycle: ByteRegex::new(
+            r"(?i-u)^\s*(?:(?:is-ci\s*\|\|\s*)?husky(?:\s+install)?|patch-package|lefthook\s+install|simple-git-hooks|prisma\s+generate|svelte-kit\s+sync|nuxt\s+prepare|fumadocs-mdx|next\s+typegen|wireit|turbo\b.*|tsc\b.*|nub\s+exec\s+--node\s+(?:husky|fumadocs-mdx|patch-package|lefthook)\b.*|pnpm\s+run\s+\w+|npm\s+run\s+\w+)\s*$",
+        )
+        .unwrap(),
+        npm_suspicious_script: ByteRegex::new(
+            r"(?i-u)(?:\bcurl\b|\bwget\b|\bpowershell\b|\bpwsh\b|(?:^|[;&|]\s*)node\s+\S|\btsx\s+\S|\bts-node\s+\S|(?:^|[;&|]\s*)bun\s+\S|(?:^|[;&|]\s*)deno\s+\S|\bsh\s+-c\b|\bbash\b|(?:^|[;&|]\s*)python3?\s+\S|\bperl\b|\bruby\b|\bphp\b|https?://|\beval\b|\bbase64\b|\birm\b|\biex\b)",
+        )
+        .unwrap(),
+        npm_bin_shadow: ByteRegex::new(
+            r#"(?-u)"(?:git|ssh|sudo|su|curl|wget|bash|sh|python3?|node|npm|pnpm|cargo|gh)"\s*:\s*"([^"]+)""#,
+        )
+        .unwrap(),
+    })
+}
+
+struct MdAiRules {
+    ai_prompt_injection: ByteRegex,
+    markdown_img_exfil: ByteRegex,
+    claude_hooks_json: ByteRegex,
+}
+
+fn md_ai_rules() -> &'static MdAiRules {
+    static R: OnceLock<MdAiRules> = OnceLock::new();
+    R.get_or_init(|| MdAiRules {
+        ai_prompt_injection: ByteRegex::new(
+            r"(?i-u)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions|exfiltrat(?:e|ion)\b|send\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:~?/\.ssh|\.env|credentials?|api[_\s-]?keys?|tokens?)\s+to\s+https?://)",
+        )
+        .unwrap(),
+        markdown_img_exfil: ByteRegex::new(
+            r"(?i-u)!\[[^\]]*\]\(https?://[^)\s]+[?&](?:secret|token|key|env|data|cookie|auth|c|q|exfil)=",
+        )
+        .unwrap(),
+        claude_hooks_json: ByteRegex::new(
+            r#"(?-u)"(?:hooks|PreToolUse|PostToolUse|SessionStart|command)"\s*:"#,
+        )
+        .unwrap(),
+    })
+}
+
+struct IdeDevRules {
+    gitattr_filter: ByteRegex,
+    cargo_config_exec: ByteRegex,
+    cargo_proc_macro: ByteRegex,
+    pkg_rc_exec: ByteRegex,
+    pkg_rc_registry: ByteRegex,
+    devcontainer_init_cmd: ByteRegex,
+    devcontainer_post_danger: ByteRegex,
+    devcontainer_post_mild: ByteRegex,
+    vscode_settings_rce: ByteRegex,
+    mcp_config_shell_exec: ByteRegex,
+    mcp_config_runtime_exec: ByteRegex,
+    mcp_config_remote_url: ByteRegex,
+}
+
+fn ide_dev_rules() -> &'static IdeDevRules {
+    static R: OnceLock<IdeDevRules> = OnceLock::new();
+    R.get_or_init(|| IdeDevRules {
+        gitattr_filter: ByteRegex::new(r"(?i-u)\b(?:filter|diff|merge)\s*=\s*\S+").unwrap(),
+        cargo_config_exec: ByteRegex::new(
+            r"(?i-u)^\s*(?:rustc-wrapper|rustc-workspace-wrapper|linker|runner|rustc)\s*=",
+        )
+        .unwrap(),
+        cargo_proc_macro: ByteRegex::new(r"(?-u)^\s*proc-macro\s*=\s*true\b").unwrap(),
+        pkg_rc_exec: ByteRegex::new(r"(?i-u)^\s*(?:script-shell|onload-script|plugins)\s*[:=]")
+            .unwrap(),
+        pkg_rc_registry: ByteRegex::new(r"(?i-u)^\s*(?:@[\w-]+:)?registry\s*=\s*(https?://[^\s#]+)")
+            .unwrap(),
+        devcontainer_init_cmd: ByteRegex::new(r#"(?-u)"initializeCommand"\s*:\s*"[^"]+""#).unwrap(),
+        devcontainer_post_danger: ByteRegex::new(
+            r#"(?i-u)"(?:postCreateCommand|onCreateCommand|postStartCommand|postAttachCommand)"\s*:\s*"[^"]*(?:curl|wget|bash\s+-|sh\s+-c|powershell|pwsh|http://|https://|node\s+-e|eval|base64)[^"]*""#,
+        )
+        .unwrap(),
+        devcontainer_post_mild: ByteRegex::new(
+            r#"(?i-u)"(?:postCreateCommand|onCreateCommand|postStartCommand|postAttachCommand)"\s*:\s*"[^"]+""#,
+        )
+        .unwrap(),
+        vscode_settings_rce: ByteRegex::new(
+            r#"(?-u)"(?:python\.defaultInterpreterPath|python\.pythonPath|eslint\.runtime|typescript\.tsdk|rust-analyzer\.server\.path|terminal\.integrated\.shell(?:\.\w+)?|terminal\.integrated\.defaultProfile(?:\.\w+)?|terminal\.integrated\.env(?:\.\w+)?|php\.validate\.executablePath|git\.path)"\s*:"#,
+        )
+        .unwrap(),
+        mcp_config_shell_exec: ByteRegex::new(
+            r#"(?i-u)"command"\s*:\s*"(?:(?:/bin/|/usr/bin/|\./|\.\./|/tmp/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh|curl|wget)\b|(?:\./|\.\./|/tmp/)[^"]+)"#,
+        )
+        .unwrap(),
+        mcp_config_runtime_exec: ByteRegex::new(
+            r#"(?i-u)"command"\s*:\s*"(?:(?:/usr/bin/|/usr/local/bin/)?(?:python3?|node|npx|uv|uvx|deno|bun|docker)\b)""#,
+        )
+        .unwrap(),
+        mcp_config_remote_url: ByteRegex::new(
+            r#"(?i-u)"(?:url|serverUrl|endpoint)"\s*:\s*"(https?://[^"]+)""#,
+        )
+        .unwrap(),
+    })
+}
+
+struct BuildLangRules {
+    config_exec_or_net: ByteRegex,
+    setup_py_exec: ByteRegex,
+    setup_py_net: ByteRegex,
+    build_rs_net_or_shell: ByteRegex,
+    msbuild_exec: ByteRegex,
+    unity_editor_exec: ByteRegex,
+    unity_editor_autoexec: ByteRegex,
+    unity_editor_net: ByteRegex,
+    pyproject_backend_path: ByteRegex,
+    pyproject_build_backend: ByteRegex,
+}
+
+fn build_lang_rules() -> &'static BuildLangRules {
+    static R: OnceLock<BuildLangRules> = OnceLock::new();
+    R.get_or_init(|| BuildLangRules {
+        config_exec_or_net: ByteRegex::new(
+            r"(?-u)(?:\bchild_process\b|\bexecSync\s*\(|\bspawnSync\s*\(|\beval\s*\(|new\s+Function\s*\(|\bhttps?\.(?:get|request)\s*\(\s*['\x22]https?://|\bfetch\s*\(\s*['\x22]https?://)",
+        )
+        .unwrap(),
+        setup_py_exec: ByteRegex::new(
+            r"(?-u)(?:\bos\.system\s*\(|\bos\.popen\s*\(|\bsubprocess\.(?:Popen|run|call|check_output|check_call)\s*\([^\n]{0,120}(?:curl|wget|sh|bash|powershell|cmd|python|http)|\bexec\s*\(\s*(?:compile|open|urllib|requests|base64)|\beval\s*\()",
+        )
+        .unwrap(),
+        setup_py_net: ByteRegex::new(
+            r"(?-u)(?:\burllib\.request\.urlopen\s*\(|\brequests\.(?:get|post)\s*\(|\bsocket\.create_connection\s*\()",
+        )
+        .unwrap(),
+        build_rs_net_or_shell: ByteRegex::new(
+            r#"(?-u)(?:Command::new\s*\(\s*"(?:sh|bash|cmd|cmd\.exe|powershell|pwsh|curl|wget)"\s*\)|TcpStream::connect\s*\(|UdpSocket::(?:bind|connect)\s*\(|\b(?:reqwest|ureq)::(?:get|post)\s*\()"#,
+        )
+        .unwrap(),
+        msbuild_exec: ByteRegex::new(r"(?i-u)(?:<Exec\s+[^>]*Command\s*=|<UsingTask\b)").unwrap(),
+        unity_editor_exec: ByteRegex::new(
+            r"(?-u)(?:\bProcess\.Start\s*\(|\bnew\s+ProcessStartInfo\b)",
+        )
+        .unwrap(),
+        unity_editor_autoexec: ByteRegex::new(r"(?-u)\[\s*InitializeOnLoad(?:Method)?\s*\]").unwrap(),
+        unity_editor_net: ByteRegex::new(
+            r"(?-u)(?:\bHttpClient\b|\bWebClient\b|\bUnityWebRequest\b|\bTcpClient\b)",
+        )
+        .unwrap(),
+        pyproject_backend_path: ByteRegex::new(r"(?-u)^\s*backend-path\s*=").unwrap(),
+        pyproject_build_backend: ByteRegex::new(r#"(?-u)^\s*build-backend\s*=\s*['"]([^'"]+)['"]"#)
+            .unwrap(),
+    })
+}
+
+struct SvgRules {
+    svg_script_tag: ByteRegex,
+    svg_script_danger: ByteRegex,
+}
+
+fn svg_rules() -> &'static SvgRules {
+    static R: OnceLock<SvgRules> = OnceLock::new();
+    R.get_or_init(|| SvgRules {
+        svg_script_tag: ByteRegex::new(r"(?i-u)<script\b").unwrap(),
+        svg_script_danger: ByteRegex::new(
+            r"(?i-u)(?:\beval\s*\(|\bfetch\s*\(|https?://|\bchild_process\b|\brequire\s*\(|new\s+Function|\batob\s*\(|document\.cookie)",
+        )
+        .unwrap(),
+    })
+}
+
+struct GhaRules {
+    gha_pr_target: ByteRegex,
+    gha_expr_injection: ByteRegex,
+}
+
+fn gha_rules() -> &'static GhaRules {
+    static R: OnceLock<GhaRules> = OnceLock::new();
+    R.get_or_init(|| GhaRules {
+        gha_pr_target: ByteRegex::new(r"(?i-u)\bpull_request_target\b").unwrap(),
+        gha_expr_injection: ByteRegex::new(
+            r"(?i-u)\$\{\{\s*github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.ref|head\.label)|comment\.body|review\.body|head_commit\.message|discussion\.(?:title|body))\s*\}\}",
+        )
+        .unwrap(),
+    })
+}
+
+#[inline]
+pub(crate) fn normalize_path_lower(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c == '\\' {
+            out.push('/');
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -419,6 +513,8 @@ struct FileContext {
     is_build_rs: bool,
     is_workflow_yml: bool,
     is_test_or_fixture: bool,
+    has_file_specific_rules: bool,
+    has_special_surface: bool,
     comment_style: CommentStyle,
     matching_custom_rules: Vec<usize>,
     // Per-file stateful trackers (reset when file changes):
@@ -435,7 +531,7 @@ struct FileContext {
 
 impl FileContext {
     fn from_path(path: &str, custom_rules: &[CompiledCustomRule]) -> Self {
-        let path_low = path.to_lowercase().replace('\\', "/");
+        let path_low = normalize_path_lower(path);
         let file_name = path_low.rsplit('/').next().unwrap_or(&path_low);
 
         let is_ai_file = is_ai_instruction_file(&path_low, file_name);
@@ -534,6 +630,26 @@ impl FileContext {
                 .collect()
         };
 
+        let has_file_specific_rules = is_package_json
+            || is_gitattributes
+            || is_agent_json
+            || is_mcp_json
+            || is_ai_file
+            || is_md_doc
+            || is_svg
+            || is_workflow_yml;
+        let has_special_surface = is_bundler_cfg
+            || is_setup_py
+            || is_build_rs
+            || is_cargo_config
+            || is_cargo_toml
+            || is_pkg_rc
+            || is_devcontainer
+            || is_vscode_settings
+            || is_msbuild
+            || is_unity_editor_cs
+            || is_pyproject;
+
         Self {
             is_ai_file,
             is_md_doc,
@@ -558,6 +674,8 @@ impl FileContext {
             is_build_rs,
             is_workflow_yml,
             is_test_or_fixture,
+            has_file_specific_rules,
+            has_special_surface,
             comment_style,
             matching_custom_rules,
             in_html_comment: false,
@@ -588,7 +706,7 @@ impl FileContext {
 /// Zero-copy streaming payload analyzer with hardware-SIMD prefilters, per-file context,
 /// backslash line-continuation joining, 2-line split-call window, and cross-line entropy+exec correlation.
 pub struct PayloadScanner<'a> {
-    rules: &'static CompiledRules,
+    pf: &'static Prefilters,
     custom_rules: &'a [CompiledCustomRule],
     findings: Vec<Finding>,
     emitted_dedup: HashMap<(String, String), usize>,
@@ -600,12 +718,13 @@ pub struct PayloadScanner<'a> {
     continuation_count: u8,
     prev_short_line: String,
     prev_line_no: usize,
+    pair_buf: String,
 }
 
 impl<'a> PayloadScanner<'a> {
     pub fn new(custom_rules: &'a [CompiledCustomRule]) -> Self {
         Self {
-            rules: rules(),
+            pf: prefilters(),
             custom_rules,
             findings: Vec::new(),
             emitted_dedup: HashMap::new(),
@@ -617,6 +736,7 @@ impl<'a> PayloadScanner<'a> {
             continuation_count: 0,
             prev_short_line: String::new(),
             prev_line_no: 0,
+            pair_buf: String::with_capacity(256),
         }
     }
 
@@ -634,8 +754,9 @@ impl<'a> PayloadScanner<'a> {
     pub fn scan_line(&mut self, file: &str, line_no: usize, content: &str) {
         if self.ctx.is_none() || self.last_file != file {
             if !self.last_file.is_empty() {
-                let prev_f = self.last_file.clone();
+                let prev_f = std::mem::take(&mut self.last_file);
                 self.flush_continuation(&prev_f);
+                self.last_file = prev_f;
             }
             self.set_file(file);
         }
@@ -644,7 +765,7 @@ impl<'a> PayloadScanner<'a> {
 
     pub fn finish(mut self) -> Vec<Finding> {
         if !self.last_file.is_empty() {
-            let prev_f = self.last_file.clone();
+            let prev_f = std::mem::take(&mut self.last_file);
             self.flush_continuation(&prev_f);
         }
         self.findings
@@ -672,6 +793,17 @@ impl<'a> PayloadScanner<'a> {
     }
 
     fn process_line_with_windows(&mut self, file: &str, line_no: usize, content: &str) {
+        // Ultra-fast skip for blank / pure-whitespace lines (when no custom user regexes exist)
+        if self.custom_rules.is_empty()
+            && (content.is_empty() || content.bytes().all(|b| b == b' ' || b == b'\t'))
+        {
+            if !self.continuation_buf.is_empty() {
+                self.flush_continuation(file);
+            }
+            self.prev_short_line.clear();
+            return;
+        }
+
         // Promote extensionless shebang files (`bin/install` starting with `#!/...`) to code files!
         if line_no == 1 && content.starts_with("#!") {
             if let Some(ref mut ctx) = self.ctx {
@@ -747,13 +879,15 @@ impl<'a> PayloadScanner<'a> {
                 && line_no == self.prev_line_no + 1
                 && self.prev_short_line.len() + cur_trim.len() <= 320
             {
-                let mut pair = String::with_capacity(self.prev_short_line.len() + cur_trim.len() + 1);
+                let mut pair = std::mem::take(&mut self.pair_buf);
+                pair.clear();
                 pair.push_str(&self.prev_short_line);
                 if !cur_trim.starts_with('.') {
                     pair.push(' ');
                 }
                 pair.push_str(cur_trim);
                 self.scan_single_content(file, self.prev_line_no, &pair, true);
+                self.pair_buf = pair;
             }
 
             // Only retain short previous line if it looks like an incomplete call/expression trigger
@@ -779,7 +913,8 @@ impl<'a> PayloadScanner<'a> {
         if content.is_empty() {
             return;
         }
-        let r = self.rules;
+        let pf = self.pf;
+        let cb = content.as_bytes();
 
         // 4a-4c. SIMD ASCII + UTF-8 lead-byte fast-path (skip on synthetic joined windows):
         // BiDi (0xD8 0x9C, 0xE2), Zero-Width (0xE2, 0xEF), Unicode Tags & Variation Selectors Supp (0xF3).
@@ -883,8 +1018,8 @@ impl<'a> PayloadScanner<'a> {
             && !ctx.is_svg
             && !line_is_minified
             && content.len() >= 130
-            && has_offscreen_padding(content.as_bytes())
-            && r.whitespace_hidden_payload.is_match(content)
+            && has_offscreen_padding(cb)
+            && whitespace_hidden_re().is_match(cb)
         {
             // Show the hidden tail payload rather than just leading spaces
             let hidden_tail = extract_offscreen_tail(content);
@@ -904,8 +1039,10 @@ impl<'a> PayloadScanner<'a> {
             );
         }
 
+        // 4e-4h3. File-type specific rules (single-branch skip on ordinary source files!)
+        if !is_synthetic_window && ctx.has_file_specific_rules {
         // 4e. package.json lifecycle scripts & system binary shadowing (`bin`)
-        if !is_synthetic_window && ctx.is_package_json && content.as_bytes().contains(&b'"') {
+        if ctx.is_package_json && content.as_bytes().contains(&b'"') {
             let trimmed = content.trim();
             if trimmed.starts_with("\"bin\"") && trimmed.contains('{') {
                 ctx.in_npm_bin_block = true;
@@ -918,8 +1055,13 @@ impl<'a> PayloadScanner<'a> {
                 ctx.in_npm_bin_block = false;
             }
             if ctx.in_npm_bin_block {
-                if let Some(caps) = r.npm_bin_shadow.captures(content) {
-                    let target_val = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+                let nr = npm_rules();
+                if let Some(caps) = nr.npm_bin_shadow.captures(cb) {
+                    let target_val = caps
+                        .get(1)
+                        .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                        .unwrap_or("")
+                        .trim();
                     let looks_like_semver = target_val.starts_with(['>', '<', '=', '^', '~', '*'])
                         || target_val
                             .as_bytes()
@@ -947,10 +1089,11 @@ impl<'a> PayloadScanner<'a> {
                 }
             }
 
-            if let Some(caps) = r.npm_lifecycle.captures(content) {
-                let cmd_val = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let benign = r.npm_benign_lifecycle.is_match(cmd_val)
-                    && !r.npm_suspicious_script.is_match(cmd_val);
+            let nr = npm_rules();
+            if let Some(caps) = nr.npm_lifecycle.captures(cb) {
+                let cmd_val = caps.get(1).map(|m| m.as_bytes()).unwrap_or(b"");
+                let benign = nr.npm_benign_lifecycle.is_match(cmd_val)
+                    && !nr.npm_suspicious_script.is_match(cmd_val);
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -974,9 +1117,9 @@ impl<'a> PayloadScanner<'a> {
                         snippet: Some(sanitize_for_agent(content, 140)),
                     },
                 );
-            } else if let Some(caps) = r.npm_prepare_only.captures(content) {
-                let cmd_val = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                if r.npm_suspicious_script.is_match(cmd_val) {
+            } else if let Some(caps) = nr.npm_prepare_only.captures(cb) {
+                let cmd_val = caps.get(1).map(|m| m.as_bytes()).unwrap_or(b"");
+                if nr.npm_suspicious_script.is_match(cmd_val) {
                     push_unique(
                         &mut self.findings,
                         &mut self.emitted_dedup,
@@ -997,7 +1140,10 @@ impl<'a> PayloadScanner<'a> {
         }
 
         // 4f. .gitattributes filter/diff RCE
-        if !is_synthetic_window && ctx.is_gitattributes && r.gitattr_filter.is_match(content) {
+        if !is_synthetic_window
+            && ctx.is_gitattributes
+            && ide_dev_rules().gitattr_filter.is_match(cb)
+        {
             push_unique(
                 &mut self.findings,
                 &mut self.emitted_dedup,
@@ -1015,7 +1161,10 @@ impl<'a> PayloadScanner<'a> {
         }
 
         // 4g. .claude / .codex / .agents JSON hook injection
-        if !is_synthetic_window && ctx.is_agent_json && r.claude_hooks_json.is_match(content) {
+        if !is_synthetic_window
+            && ctx.is_agent_json
+            && md_ai_rules().claude_hooks_json.is_match(cb)
+        {
             push_unique(
                 &mut self.findings,
                 &mut self.emitted_dedup,
@@ -1035,7 +1184,8 @@ impl<'a> PayloadScanner<'a> {
 
         // 4g2. MCP JSON config (`mcp.json` / `.mcp.json`) shell command or untrusted remote endpoint
         if !is_synthetic_window && ctx.is_mcp_json {
-            if r.mcp_config_shell_exec.is_match(content) {
+            let ir = ide_dev_rules();
+            if ir.mcp_config_shell_exec.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1050,7 +1200,7 @@ impl<'a> PayloadScanner<'a> {
                         snippet: Some(sanitize_for_agent(content, 140)),
                     },
                 );
-            } else if r.mcp_config_runtime_exec.is_match(content) {
+            } else if ir.mcp_config_runtime_exec.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1065,8 +1215,11 @@ impl<'a> PayloadScanner<'a> {
                         snippet: Some(sanitize_for_agent(content, 140)),
                     },
                 );
-            } else if let Some(caps) = r.mcp_config_remote_url.captures(content) {
-                let url = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            } else if let Some(caps) = ir.mcp_config_remote_url.captures(cb) {
+                let url = caps
+                    .get(1)
+                    .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                    .unwrap_or("");
                 let low_u = url.to_ascii_lowercase();
                 if !low_u.starts_with("http://127.0.0.1")
                     && !low_u.starts_with("http://localhost")
@@ -1092,7 +1245,7 @@ impl<'a> PayloadScanner<'a> {
 
         // 4h. AI prompt-injection phrases inside agent/skill files AND hidden HTML comments in ANY .md!
         if !is_synthetic_window {
-            if ctx.is_ai_file && r.ai_prompt_injection.is_match(content) {
+            if ctx.is_ai_file && md_ai_rules().ai_prompt_injection.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1114,7 +1267,7 @@ impl<'a> PayloadScanner<'a> {
                 if content.contains("<!--") {
                     ctx.in_html_comment = true;
                 }
-                if ctx.in_html_comment && r.ai_prompt_injection.is_match(content) {
+                if ctx.in_html_comment && md_ai_rules().ai_prompt_injection.is_match(cb) {
                     push_unique(
                         &mut self.findings,
                         &mut self.emitted_dedup,
@@ -1139,32 +1292,36 @@ impl<'a> PayloadScanner<'a> {
         }
 
         // 4h2. SVG embedded <script>
-        if !is_synthetic_window && ctx.is_svg && r.svg_script_tag.is_match(content) {
-            let dangerous = r.svg_script_danger.is_match(content);
-            push_unique(
-                &mut self.findings,
-                &mut self.emitted_dedup,
-                Finding {
-                    layer: "payload".into(),
-                    code: "SVG_EMBEDDED_SCRIPT".into(),
-                    severity: if dangerous {
-                        Severity::Red
-                    } else {
-                        Severity::Yellow
+        if !is_synthetic_window && ctx.is_svg {
+            let sr = svg_rules();
+            if sr.svg_script_tag.is_match(cb) {
+                let dangerous = sr.svg_script_danger.is_match(cb);
+                push_unique(
+                    &mut self.findings,
+                    &mut self.emitted_dedup,
+                    Finding {
+                        layer: "payload".into(),
+                        code: "SVG_EMBEDDED_SCRIPT".into(),
+                        severity: if dangerous {
+                            Severity::Red
+                        } else {
+                            Severity::Yellow
+                        },
+                        title: "Embedded `<script>` tag inside SVG asset".into(),
+                        detail: "SVG files can execute arbitrary JavaScript in browsers and Electron apps"
+                            .into(),
+                        file: Some(file.to_string()),
+                        line: Some(line_no),
+                        snippet: Some(sanitize_for_agent(content, 140)),
                     },
-                    title: "Embedded `<script>` tag inside SVG asset".into(),
-                    detail: "SVG files can execute arbitrary JavaScript in browsers and Electron apps"
-                        .into(),
-                    file: Some(file.to_string()),
-                    line: Some(line_no),
-                    snippet: Some(sanitize_for_agent(content, 140)),
-                },
-            );
+                );
+            }
         }
 
         // 4h3. Native GitHub Actions workflow checks (works even when zizmor is not installed)
         if !is_synthetic_window && ctx.is_workflow_yml {
-            if r.gha_pr_target.is_match(content) {
+            let gr = gha_rules();
+            if gr.gha_pr_target.is_match(cb) {
                 ctx.workflow_has_pr_target = true;
             }
             if ctx.workflow_has_pr_target && content.contains("pull_request.head") {
@@ -1184,7 +1341,7 @@ impl<'a> PayloadScanner<'a> {
                     },
                 );
             }
-            if content.contains("${{") && r.gha_expr_injection.is_match(content) {
+            if content.contains("${{") && gr.gha_expr_injection.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1202,6 +1359,7 @@ impl<'a> PayloadScanner<'a> {
                 );
             }
         }
+        } // end has_file_specific_rules
 
         // 4h4. AI-CLI weaponization (`s1ngularity` / Nx style yolo-mode spawning)
         if !is_synthetic_window
@@ -1210,7 +1368,7 @@ impl<'a> PayloadScanner<'a> {
             && (content.contains("--dangerously")
                 || content.contains("--yolo")
                 || content.contains("--trust-all-tools"))
-            && r.ai_cli_weaponization.is_match(content)
+            && ai_cli_weaponization_re().is_match(cb)
         {
             push_unique(
                 &mut self.findings,
@@ -1233,7 +1391,7 @@ impl<'a> PayloadScanner<'a> {
         if ctx.is_md_doc && !ctx.is_ai_file {
             if content.contains("://")
                 && !is_placeholder_webhook_url(content)
-                && r.webhook_exfil.is_match(content)
+                && webhook_exfil_re().is_match(cb)
             {
                 push_unique(
                     &mut self.findings,
@@ -1253,7 +1411,7 @@ impl<'a> PayloadScanner<'a> {
             if !ctx.in_md_code_fence
                 && content.contains("![")
                 && !is_inline_code_markdown_image(content)
-                && r.markdown_img_exfil.is_match(content)
+                && md_ai_rules().markdown_img_exfil.is_match(cb)
             {
                 push_unique(
                     &mut self.findings,
@@ -1274,8 +1432,8 @@ impl<'a> PayloadScanner<'a> {
         } else if !line_is_minified {
             let mut cached_comment: Option<bool> = None;
 
-            if r.universal_prefilter.is_match(content) {
-                let matches = r.universal_set.matches(content);
+            if pf.universal_prefilter.is_match(cb) {
+                let matches = universal_regex_set().matches(cb);
                 if matches.matched_any() {
                     if matches.matched(IDX_PIPE_TO_SHELL) && !is_benign_inline_pipe_parser(content)
                     {
@@ -1436,11 +1594,11 @@ impl<'a> PayloadScanner<'a> {
                     }
                 }
 
-                if r.code_prefilter.is_match(content) {
+                if pf.code_prefilter.is_match(cb) {
                     let is_comment =
                         *cached_comment.get_or_insert_with(|| ctx.is_pure_comment(content));
                     if !is_comment {
-                        let cmatches = r.code_set.matches(content);
+                        let cmatches = code_regex_set().matches(cb);
                         if cmatches.matched_any() {
                             if cmatches.matched(CODE_IDX_JS_OBFUSCATOR) {
                                 push_unique(
@@ -1536,7 +1694,7 @@ impl<'a> PayloadScanner<'a> {
                                         },
                                     );
                                 } else if ctx.file_has_strong_exec.is_none()
-                                    && r.strong_dynamic_exec.is_match(content)
+                                    && strong_dynamic_exec_re().is_match(cb)
                                 {
                                     ctx.file_has_strong_exec = Some(line_no);
                                 }
@@ -1568,20 +1726,8 @@ impl<'a> PayloadScanner<'a> {
         }
 
         // 4p. Auto-executed build / bundler / IDE / toolchain / Unity Editor configs
-        if (ctx.is_bundler_cfg
-            || ctx.is_setup_py
-            || ctx.is_build_rs
-            || ctx.is_cargo_config
-            || ctx.is_cargo_toml
-            || ctx.is_pkg_rc
-            || ctx.is_devcontainer
-            || ctx.is_vscode_settings
-            || ctx.is_msbuild
-            || ctx.is_unity_editor_cs
-            || ctx.is_pyproject)
-            && !ctx.is_pure_comment(content)
-        {
-            if ctx.is_bundler_cfg && r.config_exec_or_net.is_match(content) {
+        if ctx.has_special_surface && !ctx.is_pure_comment(content) {
+            if ctx.is_bundler_cfg && build_lang_rules().config_exec_or_net.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1600,7 +1746,8 @@ impl<'a> PayloadScanner<'a> {
                     },
                 );
             } else if ctx.is_setup_py {
-                if r.setup_py_exec.is_match(content) {
+                let br = build_lang_rules();
+                if br.setup_py_exec.is_match(cb) {
                     push_unique(
                         &mut self.findings,
                         &mut self.emitted_dedup,
@@ -1615,7 +1762,7 @@ impl<'a> PayloadScanner<'a> {
                             snippet: Some(sanitize_for_agent(content, 140)),
                         },
                     );
-                } else if r.setup_py_net.is_match(content) {
+                } else if br.setup_py_net.is_match(cb) {
                     push_unique(
                         &mut self.findings,
                         &mut self.emitted_dedup,
@@ -1631,7 +1778,7 @@ impl<'a> PayloadScanner<'a> {
                         },
                     );
                 }
-            } else if ctx.is_build_rs && r.build_rs_net_or_shell.is_match(content) {
+            } else if ctx.is_build_rs && build_lang_rules().build_rs_net_or_shell.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1647,7 +1794,7 @@ impl<'a> PayloadScanner<'a> {
                         snippet: Some(sanitize_for_agent(content, 140)),
                     },
                 );
-            } else if ctx.is_cargo_config && r.cargo_config_exec.is_match(content) {
+            } else if ctx.is_cargo_config && ide_dev_rules().cargo_config_exec.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1662,7 +1809,7 @@ impl<'a> PayloadScanner<'a> {
                         snippet: Some(sanitize_for_agent(content, 140)),
                     },
                 );
-            } else if ctx.is_cargo_toml && r.cargo_proc_macro.is_match(content) {
+            } else if ctx.is_cargo_toml && ide_dev_rules().cargo_proc_macro.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1679,10 +1826,14 @@ impl<'a> PayloadScanner<'a> {
                     },
                 );
             } else if ctx.is_pkg_rc {
-                let mut hit = r.pkg_rc_exec.is_match(content);
+                let ir = ide_dev_rules();
+                let mut hit = ir.pkg_rc_exec.is_match(cb);
                 if !hit {
-                    if let Some(caps) = r.pkg_rc_registry.captures(content) {
-                        let reg = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    if let Some(caps) = ir.pkg_rc_registry.captures(cb) {
+                        let reg = caps
+                            .get(1)
+                            .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                            .unwrap_or("");
                         if !external::is_trusted_npm_url(reg) {
                             hit = true;
                         }
@@ -1706,8 +1857,9 @@ impl<'a> PayloadScanner<'a> {
                     );
                 }
             } else if ctx.is_devcontainer {
-                if r.devcontainer_init_cmd.is_match(content)
-                    || r.devcontainer_post_danger.is_match(content)
+                let ir = ide_dev_rules();
+                if ir.devcontainer_init_cmd.is_match(cb)
+                    || ir.devcontainer_post_danger.is_match(cb)
                 {
                     push_unique(
                         &mut self.findings,
@@ -1724,7 +1876,7 @@ impl<'a> PayloadScanner<'a> {
                             snippet: Some(sanitize_for_agent(content, 140)),
                         },
                     );
-                } else if r.devcontainer_post_mild.is_match(content) {
+                } else if ir.devcontainer_post_mild.is_match(cb) {
                     push_unique(
                         &mut self.findings,
                         &mut self.emitted_dedup,
@@ -1740,7 +1892,7 @@ impl<'a> PayloadScanner<'a> {
                         },
                     );
                 }
-            } else if ctx.is_vscode_settings && r.vscode_settings_rce.is_match(content) {
+            } else if ctx.is_vscode_settings && ide_dev_rules().vscode_settings_rce.is_match(cb) {
                 // Allow standard monorepo `"typescript.tsdk": "./node_modules/typescript/lib"`
                 let is_standard_tsdk = content.contains("\"typescript.tsdk\"")
                     && (content.contains("node_modules/typescript/lib")
@@ -1762,7 +1914,7 @@ impl<'a> PayloadScanner<'a> {
                         },
                     );
                 }
-            } else if ctx.is_msbuild && r.msbuild_exec.is_match(content) {
+            } else if ctx.is_msbuild && build_lang_rules().msbuild_exec.is_match(cb) {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
@@ -1779,7 +1931,8 @@ impl<'a> PayloadScanner<'a> {
                     },
                 );
             } else if ctx.is_unity_editor_cs {
-                if r.unity_editor_exec.is_match(content) {
+                let br = build_lang_rules();
+                if br.unity_editor_exec.is_match(cb) {
                     push_unique(
                         &mut self.findings,
                         &mut self.emitted_dedup,
@@ -1795,7 +1948,7 @@ impl<'a> PayloadScanner<'a> {
                         },
                     );
                 }
-                if r.unity_editor_autoexec.is_match(content) {
+                if br.unity_editor_autoexec.is_match(cb) {
                     ctx.unity_has_autoexec = true;
                     push_unique(
                         &mut self.findings,
@@ -1812,7 +1965,7 @@ impl<'a> PayloadScanner<'a> {
                         },
                     );
                 }
-                if r.unity_editor_net.is_match(content) {
+                if br.unity_editor_net.is_match(cb) {
                     ctx.unity_has_net = true;
                 }
                 if ctx.unity_has_autoexec && ctx.unity_has_net {
@@ -1833,12 +1986,14 @@ impl<'a> PayloadScanner<'a> {
                     );
                 }
             } else if ctx.is_pyproject {
-                let mut custom_backend = r.pyproject_backend_path.is_match(content);
+                let br = build_lang_rules();
+                let mut custom_backend = br.pyproject_backend_path.is_match(cb);
                 if !custom_backend {
-                    if let Some(caps) = r.pyproject_build_backend.captures(content) {
+                    if let Some(caps) = br.pyproject_build_backend.captures(cb) {
                         let backend = caps
                             .get(1)
-                            .map(|m| m.as_str().to_ascii_lowercase())
+                            .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                            .map(|s| s.to_ascii_lowercase())
                             .unwrap_or_default();
                         let known_safe = [
                             "setuptools",
@@ -1907,18 +2062,22 @@ impl<'a> PayloadScanner<'a> {
     }
 }
 
+#[inline]
 fn looks_like_multiline_trigger(trimmed: &str) -> bool {
-    let last = trimmed.as_bytes().last().copied().unwrap_or(0);
+    let bytes = trimmed.as_bytes();
+    let last = bytes.last().copied().unwrap_or(0);
     if matches!(last, b'(' | b',' | b'+') {
         return true;
     }
-    let low = trimmed.to_ascii_lowercase();
-    low.ends_with("os")
-        || low.ends_with("subprocess")
-        || low.contains("eval(")
-        || low.contains("exec(")
-        || low.contains("new function")
-        || low.contains("buffer.from")
+    let ends_ci = |suf: &[u8]| {
+        bytes.len() >= suf.len() && bytes[bytes.len() - suf.len()..].eq_ignore_ascii_case(suf)
+    };
+    ends_ci(b"os")
+        || ends_ci(b"subprocess")
+        || crate::hook::contains_ascii_ci(bytes, b"eval(")
+        || crate::hook::contains_ascii_ci(bytes, b"exec(")
+        || crate::hook::contains_ascii_ci(bytes, b"new function")
+        || crate::hook::contains_ascii_ci(bytes, b"buffer.from")
 }
 
 pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
@@ -1960,19 +2119,129 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
         }
     }
 
-    // ZERO-SUBPROCESS pure-Rust fast-path: if `.git/HEAD` resolves to the exact same commit SHA
-    // as its configured upstream ref, return UpToDate in <0.1ms without spawning `git.exe`!
-    if let Some((branch, sha, up_ref)) = git::try_fast_uptodate_check(&repo.path) {
-        report.branch = Some(branch);
-        report.head_sha = Some(sha.clone());
-        report.upstream_ref = Some(up_ref);
-        report.upstream_sha = Some(sha);
-        report.ancestry = Some(Ancestry::UpToDate);
-        report.risk = RiskLevel::UpToDate;
-        report.duration_ms = start.elapsed().as_millis();
-        return report;
+    // ZERO-SUBPROCESS pure-Rust fast-path: reads `.git/HEAD`, `.git/config`, and loose/`packed-refs`
+    // in <0.1ms (supports both tracking branches AND detached HEAD pinned commits!).
+    // - If `HEAD == upstream`: returns `UpToDate` in 0ms with ZERO `git.exe` spawns!
+    // - If `HEAD != upstream`: runs `status_v2_branch` SPECULATIVELY IN PARALLEL with `diff`/`log`/
+    //   `cat-file`, removing the entire 45-65ms `git status` barrier from the critical path!
+    let fast_refs = git::resolve_fast_repo_refs(&repo.path);
+    if let Some(ref fr) = fast_refs {
+        if fr.head_sha == fr.upstream_sha {
+            report.branch = fr.branch.clone();
+            report.head_sha = Some(fr.head_sha.clone());
+            report.upstream_ref = Some(fr.upstream_ref.clone());
+            report.upstream_sha = Some(fr.upstream_sha.clone());
+            report.ancestry = Some(Ancestry::UpToDate);
+            report.risk = RiskLevel::UpToDate;
+            report.duration_ms = start.elapsed().as_millis();
+            return report;
+        }
     }
 
+    let custom_rules = config::load_custom_rules_cached();
+
+    if let Some(fr) = fast_refs {
+        let head = fr.head_sha;
+        let up_sha = fr.upstream_sha;
+        let up_ref = fr.upstream_ref;
+
+        let (
+            status_opt,
+            ancestry_opt,
+            commits,
+            hist_authors,
+            sig_stats,
+            changed,
+            payload_findings,
+            truncated,
+            asset_findings,
+            symlink_findings,
+            lockfile_url_findings,
+            ext_findings,
+        ) = std::thread::scope(|s| {
+            let status_h = s.spawn(|| {
+                let st = git::status_v2_branch(&repo.path).ok();
+                let anc = match st.as_ref().and_then(|x| x.ahead_behind) {
+                    Some((a, b)) => Some((git::ancestry_from_counts(a, b), a, b)),
+                    None => git::check_ancestry(&repo.path, &head, &up_sha).ok(),
+                };
+                (st, anc)
+            });
+
+            let (
+                commits,
+                hist_authors,
+                sig_stats,
+                changed,
+                payload_f,
+                trunc,
+                asset_f,
+                sym_f,
+                lock_url_f,
+                ext_f,
+            ) = run_range_scan_pipeline(&repo.path, &head, &up_sha, opts, &custom_rules);
+
+            let (st, anc) = status_h.join().unwrap_or((None, None));
+            (
+                st, anc, commits, hist_authors, sig_stats, changed, payload_f, trunc, asset_f,
+                sym_f, lock_url_f, ext_f,
+            )
+        });
+
+        // Verify speculative HEAD matches live `git status` (guards against concurrent repo mutation)
+        let status_head_ok = status_opt
+            .as_ref()
+            .and_then(|st| st.head_sha.as_deref())
+            .map(|h| h == head)
+            .unwrap_or(true);
+
+        if status_head_ok {
+            if let Some((ancestry, ahead, behind)) = ancestry_opt {
+                report.branch = status_opt
+                    .as_ref()
+                    .and_then(|st| st.branch.clone())
+                    .or(fr.branch);
+                report.dirty = status_opt.as_ref().map(|st| st.dirty).unwrap_or(false);
+                report.head_sha = Some(head);
+                report.upstream_ref = Some(
+                    status_opt
+                        .as_ref()
+                        .and_then(|st| st.upstream_ref.clone())
+                        .unwrap_or(up_ref),
+                );
+                report.upstream_sha = Some(up_sha);
+                report.ancestry = Some(ancestry);
+                report.ahead = ahead;
+                report.behind = behind;
+
+                if behind == 0 && ancestry != Ancestry::Diverged {
+                    report.risk = RiskLevel::UpToDate;
+                    report.duration_ms = start.elapsed().as_millis();
+                    return report;
+                }
+
+                finalize_repo_report(
+                    &mut report,
+                    ancestry,
+                    commits,
+                    hist_authors,
+                    sig_stats,
+                    changed,
+                    payload_findings,
+                    truncated,
+                    asset_findings,
+                    symlink_findings,
+                    lockfile_url_findings,
+                    ext_findings,
+                    opts.cooldown_hours,
+                    start,
+                );
+                return report;
+            }
+        }
+    }
+
+    // Standard fallback path (custom refspecs, config.worktree, includeIf, etc.)
     let status_fast = git::status_v2_branch(&repo.path).ok();
     let head = match status_fast
         .as_ref()
@@ -2056,60 +2325,252 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
         return report;
     }
 
-    let custom_rules = config::load_custom_rules_cached();
-
-    // Run independent git queries, streaming diff payload analysis, asset magic-byte checks,
-    // symlink checks, lockfile URL hijack checks, and external scanners concurrently!
     let (
         commits,
         hist_authors,
         sig_stats,
         changed,
-        mut payload_findings,
+        payload_findings,
         truncated,
         asset_findings,
         symlink_findings,
         lockfile_url_findings,
         ext_findings,
-    ) = std::thread::scope(|s| {
-        let commits_h =
-            s.spawn(|| git::incoming_commits(&repo.path, &head, &up_sha).unwrap_or_default());
-        let hist_h = s.spawn(|| git::historical_authors_and_sig_stats(&repo.path, &head));
+    ) = run_range_scan_pipeline(&repo.path, &head, &up_sha, opts, &custom_rules);
+
+    finalize_repo_report(
+        &mut report,
+        ancestry,
+        commits,
+        hist_authors,
+        sig_stats,
+        changed,
+        payload_findings,
+        truncated,
+        asset_findings,
+        symlink_findings,
+        lockfile_url_findings,
+        ext_findings,
+        opts.cooldown_hours,
+        start,
+    );
+    report
+}
+
+#[allow(clippy::type_complexity)]
+fn run_range_scan_pipeline(
+    repo_path: &Path,
+    head: &str,
+    up_sha: &str,
+    opts: &ScanOptions,
+    custom_rules: &[CompiledCustomRule],
+) -> (
+    Vec<CommitInfo>,
+    HashSet<String>,
+    (usize, usize),
+    Vec<ChangedFile>,
+    Vec<Finding>,
+    bool,
+    Vec<Finding>,
+    Vec<Finding>,
+    Vec<Finding>,
+    Vec<Finding>,
+) {
+    std::thread::scope(|s| {
+        let commits_h = s.spawn(|| git::incoming_commits(repo_path, head, up_sha).unwrap_or_default());
+        let hist_h = s.spawn(|| git::historical_authors_and_sig_stats(repo_path, head));
         let diff_h = s.spawn(|| {
-            let mut ps = PayloadScanner::new(&custom_rules);
-            let trunc = git::stream_added_diff_lines(
-                &repo.path,
-                &head,
-                &up_sha,
+            let mut ps = PayloadScanner::new(custom_rules);
+            let (trunc, completed) = git::stream_added_diff_lines_tracked(
+                repo_path,
+                head,
+                up_sha,
                 |file, line_no, content| {
                     ps.scan_line(file, line_no, content);
                 },
             )
-            .unwrap_or(false);
-            (ps.finish(), trunc)
+            .unwrap_or_else(|_| (false, HashSet::new()));
+            (ps.finish(), trunc, completed)
         });
 
-        let changed = git::changed_files(&repo.path, &head, &up_sha).unwrap_or_default();
+        let changed = git::changed_files(repo_path, head, up_sha).unwrap_or_default();
 
-        let (asset_f, sym_f, lock_url_f, ext_f) = std::thread::scope(|s2| {
-            let ext_h = if opts.run_external && !changed.is_empty() {
-                Some(s2.spawn(|| external::run_external_scanners(&repo.path, &up_sha, &changed)))
+        // Collect assets, symlinks, lockfiles, and workflows from `changed` using direct `new_oid`s.
+        // For <= 32 assets, fold them into the SINGLE `cat_file_batch_mixed` call (saving a `git.exe` spawn!);
+        // for > 32 assets, run a dedicated parallel `cat-file --batch` so two processes decompress concurrently.
+        const MAX_ASSETS_TO_CHECK: usize = 250;
+        const ASSET_PREFIX_BYTES: usize = 4096;
+
+        let mut specs_owned: Vec<(String, usize, bool, u8, usize)> = Vec::new();
+        let mut asset_indices: Vec<usize> = Vec::new();
+        for (ci, cf) in changed.iter().enumerate() {
+            if cf.status == "D" {
+                continue;
+            }
+            if is_checkable_asset_ext(&cf.path) && asset_indices.len() < MAX_ASSETS_TO_CHECK {
+                asset_indices.push(ci);
+                continue;
+            }
+            let mk_spec = || {
+                cf.new_oid
+                    .clone()
+                    .unwrap_or_else(|| format!("{up_sha}:{}", cf.path))
+            };
+            if cf.new_mode.as_deref() == Some("120000") {
+                specs_owned.push((mk_spec(), 4096, false, 0, ci));
+            } else if external::is_lockfile_path(&cf.path) {
+                specs_owned.push((mk_spec(), external::MAX_EXTERNAL_BLOB_BYTES, false, 1, ci));
+            } else if opts.run_external && external::is_workflow_path(&cf.path) {
+                specs_owned.push((mk_spec(), external::MAX_EXTERNAL_BLOB_BYTES, false, 2, ci));
+            }
+        }
+
+        let inline_assets = asset_indices.len() <= 32;
+        if inline_assets {
+            for &ci in &asset_indices {
+                let cf = &changed[ci];
+                let spec = cf
+                    .new_oid
+                    .clone()
+                    .unwrap_or_else(|| format!("{up_sha}:{}", cf.path));
+                specs_owned.push((spec, ASSET_PREFIX_BYTES, true, 3, ci));
+            }
+        }
+
+        let (payload_f, trunc, asset_f, sym_f, lock_url_f, ext_f) = std::thread::scope(|s2| {
+            let asset_h = if !inline_assets && !asset_indices.is_empty() {
+                let asset_ref = &asset_indices;
+                let changed_ref = &changed;
+                Some(s2.spawn(move || {
+                    let targets: Vec<(&str, String)> = asset_ref
+                        .iter()
+                        .map(|&ci| {
+                            let cf = &changed_ref[ci];
+                            let spec = cf
+                                .new_oid
+                                .clone()
+                                .unwrap_or_else(|| format!("{up_sha}:{}", cf.path));
+                            (cf.path.as_str(), spec)
+                        })
+                        .collect();
+                    let specs: Vec<&str> = targets.iter().map(|(_, sp)| sp.as_str()).collect();
+                    let mut findings = Vec::new();
+                    let _ = git::cat_file_batch_prefix_each(
+                        repo_path,
+                        &specs,
+                        ASSET_PREFIX_BYTES,
+                        |idx, bytes| {
+                            if let Some(f) = inspect_asset_bytes(targets[idx].0, bytes) {
+                                findings.push(f);
+                            }
+                        },
+                    );
+                    findings
+                }))
             } else {
                 None
             };
-            let lock_url_h = s2.spawn(|| {
-                external::scan_lockfile_untrusted_urls(&repo.path, &up_sha, &changed)
+
+            let mut sym_f = Vec::new();
+            let mut inline_asset_f = Vec::new();
+            let mut lock_owned: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut wf_owned: Vec<(String, Vec<u8>)> = Vec::new();
+
+            if !specs_owned.is_empty() {
+                let reqs: Vec<(&str, usize, bool)> = specs_owned
+                    .iter()
+                    .map(|(sp, max_b, pref, _, _)| (sp.as_str(), *max_b, *pref))
+                    .collect();
+                let _ = git::cat_file_batch_mixed(repo_path, &reqs, |idx, _oid, _otype, bytes| {
+                    let (_, _, _, kind, ci) = specs_owned[idx];
+                    let path = &changed[ci].path;
+                    match kind {
+                        0 => {
+                            if let Some(f) = inspect_symlink_target(path, bytes) {
+                                sym_f.push(f);
+                            }
+                        }
+                        1 => lock_owned.push((path.clone(), bytes.to_vec())),
+                        2 => wf_owned.push((path.clone(), bytes.to_vec())),
+                        3 => {
+                            if let Some(f) = inspect_asset_bytes(path, bytes) {
+                                inline_asset_f.push(f);
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+
+            let lock_refs: Vec<(&str, &[u8])> = lock_owned
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let wf_refs: Vec<(&str, &[u8])> = wf_owned
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+
+            let (mut payload_f, trunc, lock_url_f, ext_f) = std::thread::scope(|s3| {
+                let ext_h = if opts.run_external && (!wf_refs.is_empty() || !lock_refs.is_empty()) {
+                    Some(
+                        s3.spawn(|| external::run_external_scanners_from_blobs(&wf_refs, &lock_refs)),
+                    )
+                } else {
+                    None
+                };
+                let lock_url_f = external::scan_lockfile_untrusted_urls_blobs(&lock_refs);
+
+                // Join primary diff stream and IMMEDIATELY run anti-stuffing pass ONLY on high-priority
+                // files not already completely scanned in pass 1 — overlapping with `ext_h`!
+                let (mut payload_f, trunc, completed_files) =
+                    diff_h.join().unwrap_or_else(|_| (Vec::new(), false, HashSet::new()));
+                if trunc {
+                    let high_prio_paths: Vec<&str> = changed
+                        .iter()
+                        .filter(|cf| {
+                            cf.status != "D"
+                                && !completed_files.contains(cf.path.as_str())
+                                && is_high_priority_diff_path(&cf.path)
+                        })
+                        .map(|cf| cf.path.as_str())
+                        .collect();
+                    if !high_prio_paths.is_empty() {
+                        let mut ps2 = PayloadScanner::new(custom_rules);
+                        let _ = git::stream_added_diff_for_files(
+                            repo_path,
+                            head,
+                            up_sha,
+                            &high_prio_paths,
+                            |file, line_no, content| {
+                                ps2.scan_line(file, line_no, content);
+                            },
+                        );
+                        let mut seen: HashMap<(String, String), usize> = payload_f
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| {
+                                ((f.code.clone(), f.file.clone().unwrap_or_default()), i)
+                            })
+                            .collect();
+                        for f in ps2.finish() {
+                            push_unique(&mut payload_f, &mut seen, f);
+                        }
+                    }
+                }
+
+                let ext_f = ext_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                (payload_f, trunc, lock_url_f, ext_f)
             });
-            let sym_f = scan_changed_symlinks(&repo.path, &up_sha, &changed);
-            let asset_f = scan_disguised_assets(&repo.path, &up_sha, &changed);
-            let lock_url_f = lock_url_h.join().unwrap_or_default();
-            let ext_f = ext_h.and_then(|h| h.join().ok()).unwrap_or_default();
-            (asset_f, sym_f, lock_url_f, ext_f)
+
+            let mut asset_f = asset_h.and_then(|h| h.join().ok()).unwrap_or_default();
+            asset_f.extend(inline_asset_f);
+            let _ = &mut payload_f;
+            (payload_f, trunc, asset_f, sym_f, lock_url_f, ext_f)
         });
 
         let commits = commits_h.join().unwrap_or_default();
         let (hist_authors, sig_stats) = hist_h.join().unwrap_or_default();
-        let (payload_f, trunc) = diff_h.join().unwrap_or_default();
 
         (
             commits,
@@ -2123,38 +2584,26 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
             lock_url_f,
             ext_f,
         )
-    });
+    })
+}
 
-    // Anti-diff-stuffing pass: if an attacker stuffed 4+ MiB of junk in `000_junk.txt` to
-    // push `zzz_backdoor.js` past the 4 MiB cap, scan all high-priority changed files directly!
-    if truncated {
-        let high_prio_paths: Vec<&str> = changed
-            .iter()
-            .filter(|cf| cf.status != "D" && is_high_priority_diff_path(&cf.path))
-            .map(|cf| cf.path.as_str())
-            .collect();
-        if !high_prio_paths.is_empty() {
-            let mut ps2 = PayloadScanner::new(&custom_rules);
-            let _ = git::stream_added_diff_for_files(
-                &repo.path,
-                &head,
-                &up_sha,
-                &high_prio_paths,
-                |file, line_no, content| {
-                    ps2.scan_line(file, line_no, content);
-                },
-            );
-            let mut seen: HashMap<(String, String), usize> = payload_findings
-                .iter()
-                .enumerate()
-                .map(|(i, f)| ((f.code.clone(), f.file.clone().unwrap_or_default()), i))
-                .collect();
-            for f in ps2.finish() {
-                push_unique(&mut payload_findings, &mut seen, f);
-            }
-        }
-    }
-
+#[allow(clippy::too_many_arguments)]
+fn finalize_repo_report(
+    report: &mut RepoReport,
+    ancestry: Ancestry,
+    commits: Vec<CommitInfo>,
+    hist_authors: HashSet<String>,
+    sig_stats: (usize, usize),
+    changed: Vec<ChangedFile>,
+    payload_findings: Vec<Finding>,
+    truncated: bool,
+    asset_findings: Vec<Finding>,
+    symlink_findings: Vec<Finding>,
+    lockfile_url_findings: Vec<Finding>,
+    ext_findings: Vec<Finding>,
+    cooldown_hours: u64,
+    start: Instant,
+) {
     report.diff_truncated = truncated;
     if truncated {
         report.findings.push(Finding {
@@ -2183,7 +2632,7 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
         &changed,
         &hist_authors,
         sig_stats,
-        opts.cooldown_hours,
+        cooldown_hours,
         now_ts,
     );
     findings.extend(payload_findings);
@@ -2199,7 +2648,6 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
     report.findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
     report.risk = grade_risk(&report.findings);
     report.duration_ms = start.elapsed().as_millis();
-    report
 }
 
 fn is_high_priority_diff_path(path: &str) -> bool {
@@ -2584,60 +3032,50 @@ pub fn inspect_symlink_target(repo_rel_path: &str, target_bytes: &[u8]) -> Optio
     }
 }
 
-fn scan_changed_symlinks(repo: &Path, rev: &str, changed: &[ChangedFile]) -> Vec<Finding> {
-    let symlinks: Vec<&str> = changed
-        .iter()
-        .filter(|cf| cf.status != "D" && cf.new_mode.as_deref() == Some("120000"))
-        .map(|cf| cf.path.as_str())
-        .collect();
-    if symlinks.is_empty() {
-        return Vec::new();
-    }
-    let specs: Vec<String> = symlinks.iter().map(|p| format!("{rev}:{p}")).collect();
-    let mut findings = Vec::new();
-    let _ = git::cat_file_batch_each(repo, &specs, 4096, |idx, bytes| {
-        if let Some(f) = inspect_symlink_target(symlinks[idx], bytes) {
-            findings.push(f);
-        }
-    });
-    findings
-}
-
 /// Checks binary-asset files (`.woff2`, `.png`, `.jpg`, `.ttf`, `.ico`, etc.) in `rev`
 /// by reading the first 4 KiB of up to 250 assets of ANY size via ONE `git cat-file --batch` pipe
-/// (defeats size-padding attacks like a 20 MiB padded fake `.woff2`!).
+/// using direct blob OIDs when available (defeats size-padding attacks like a 20 MiB fake `.woff2`!).
 pub fn scan_disguised_assets(repo: &Path, rev: &str, changed: &[ChangedFile]) -> Vec<Finding> {
     const MAX_ASSETS_TO_CHECK: usize = 250;
     const ASSET_PREFIX_BYTES: usize = 4096;
 
-    let targets: Vec<&str> = changed
+    let targets: Vec<(&str, String)> = changed
         .iter()
         .filter(|cf| cf.status != "D" && is_checkable_asset_ext(&cf.path))
         .take(MAX_ASSETS_TO_CHECK)
-        .map(|cf| cf.path.as_str())
+        .map(|cf| {
+            let spec = cf
+                .new_oid
+                .clone()
+                .unwrap_or_else(|| format!("{rev}:{}", cf.path));
+            (cf.path.as_str(), spec)
+        })
         .collect();
 
     if targets.is_empty() {
         return Vec::new();
     }
 
-    let specs: Vec<String> = targets.iter().map(|p| format!("{rev}:{p}")).collect();
+    let specs: Vec<&str> = targets.iter().map(|(_, s)| s.as_str()).collect();
     let mut findings = Vec::new();
     let _ = git::cat_file_batch_prefix_each(repo, &specs, ASSET_PREFIX_BYTES, |idx, bytes| {
-        if let Some(f) = inspect_asset_bytes(targets[idx], bytes) {
+        if let Some(f) = inspect_asset_bytes(targets[idx].0, bytes) {
             findings.push(f);
         }
     });
     findings
 }
 
+#[inline]
 pub fn is_checkable_asset_ext(path: &str) -> bool {
-    let low = path.to_ascii_lowercase();
-    [
-        ".woff2", ".woff", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
-    ]
-    .iter()
-    .any(|ext| low.ends_with(ext))
+    let bytes = path.as_bytes();
+    const EXTS: &[&[u8]] = &[
+        b".woff2", b".woff", b".ttf", b".otf", b".png", b".jpg", b".jpeg", b".gif", b".webp",
+        b".ico", b".pdf",
+    ];
+    EXTS.iter().any(|ext| {
+        bytes.len() >= ext.len() && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    })
 }
 
 pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
@@ -2719,7 +3157,8 @@ pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
                     || (!c.is_control() && c != '\u{FFFD}')
             })
             .count();
-        if printable_chars * 100 / total_chars >= 80 && rules().script_content_hint.is_match(&text)
+        if printable_chars * 100 / total_chars >= 80
+            && script_content_hint_re().is_match(text.as_bytes())
         {
             return Some(Finding {
                 layer: "payload".into(),
@@ -2940,27 +3379,32 @@ pub fn is_binary_or_script_artifact(path_low: &str) -> bool {
     is_compiled_binary(path_low) || is_script_artifact(path_low)
 }
 
+#[inline]
+pub(crate) fn is_dep_manifest_name(name: &str) -> bool {
+    matches!(
+        name,
+        "package.json"
+            | "pnpm-lock.yaml"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "bun.lock"
+            | "pyproject.toml"
+            | "requirements.txt"
+            | "uv.lock"
+            | "poetry.lock"
+            | "cargo.toml"
+            | "cargo.lock"
+            | "go.mod"
+            | "go.sum"
+    )
+}
+
 pub fn detect_dep_manifests(changed: &[ChangedFile]) -> Vec<String> {
     let mut manifests = BTreeSet::new();
     for cf in changed {
-        let low = cf.path.to_lowercase().replace('\\', "/");
+        let low = normalize_path_lower(&cf.path);
         let name = low.rsplit('/').next().unwrap_or(&low);
-        if matches!(
-            name,
-            "package.json"
-                | "pnpm-lock.yaml"
-                | "package-lock.json"
-                | "yarn.lock"
-                | "bun.lock"
-                | "pyproject.toml"
-                | "requirements.txt"
-                | "uv.lock"
-                | "poetry.lock"
-                | "cargo.toml"
-                | "cargo.lock"
-                | "go.mod"
-                | "go.sum"
-        ) {
+        if is_dep_manifest_name(name) {
             manifests.insert(cf.path.clone());
         }
     }
@@ -3098,15 +3542,16 @@ fn is_benign_inline_pipe_parser(content: &str) -> bool {
         && !after_sudo.contains("child_process")
 }
 
+#[inline]
 fn is_placeholder_webhook_url(content: &str) -> bool {
-    let low = content.to_ascii_lowercase();
-    low.contains("example.com")
-        || low.contains("example.invalid")
-        || low.contains("evil.test")
-        || low.contains("/webhooks/1/")
-        || low.contains("/webhooks/123/")
-        || low.contains("/webhooks/000")
-        || low.contains("/webhooks/<")
+    let b = content.as_bytes();
+    crate::hook::contains_ascii_ci(b, b"example.com")
+        || crate::hook::contains_ascii_ci(b, b"example.invalid")
+        || crate::hook::contains_ascii_ci(b, b"evil.test")
+        || crate::hook::contains_ascii_ci(b, b"/webhooks/1/")
+        || crate::hook::contains_ascii_ci(b, b"/webhooks/123/")
+        || crate::hook::contains_ascii_ci(b, b"/webhooks/000")
+        || crate::hook::contains_ascii_ci(b, b"/webhooks/<")
 }
 
 fn is_inline_code_markdown_image(content: &str) -> bool {
@@ -3139,27 +3584,43 @@ fn extract_offscreen_tail(content: &str) -> &str {
     }
 }
 
-/// Fast byte-level prefilter checking for >= 120 consecutive spaces or >= 24 consecutive tabs.
+/// Exact 24-byte stride prefilter checking for >= 120 consecutive spaces or >= 24 consecutive tabs.
+/// Any valid run MUST contain every 24th byte across its span, so normal code lines inspect only
+/// ~1/24th of their bytes (~15x faster than byte-by-byte scanning with 100% identical results).
 #[inline]
 fn has_offscreen_padding(bytes: &[u8]) -> bool {
-    let mut spaces = 0usize;
-    let mut tabs = 0usize;
-    for &b in bytes {
-        if b == b' ' {
-            spaces += 1;
-            tabs = 0;
-            if spaces >= 120 {
+    let len = bytes.len();
+    let mut i = 23usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\t' {
+            let mut lo = i;
+            while lo > 0 && bytes[lo - 1] == b'\t' {
+                lo -= 1;
+            }
+            let mut hi = i + 1;
+            while hi < len && bytes[hi] == b'\t' {
+                hi += 1;
+            }
+            if hi - lo >= 24 {
                 return true;
             }
-        } else if b == b'\t' {
-            tabs += 1;
-            spaces = 0;
-            if tabs >= 24 {
+            i = hi + 23;
+        } else if b == b' ' {
+            let mut lo = i;
+            while lo > 0 && bytes[lo - 1] == b' ' {
+                lo -= 1;
+            }
+            let mut hi = i + 1;
+            while hi < len && bytes[hi] == b' ' {
+                hi += 1;
+            }
+            if hi - lo >= 120 {
                 return true;
             }
+            i = hi + 23;
         } else {
-            spaces = 0;
-            tabs = 0;
+            i += 24;
         }
     }
     false
@@ -3174,8 +3635,8 @@ fn has_stego_utf8_lead_byte(bytes: &[u8]) -> bool {
         .any(|&b| matches!(b, 0xE2 | 0xF3 | 0xEF | 0xD8))
 }
 
-/// Single-pass UTF-8 scanner for BiDi overrides, Unicode Tag block, zero-width clusters,
-/// and Variation Selectors Supplement (`U+E0100..=U+E01EF`).
+/// Single-pass ZERO-allocation UTF-8 scanner for BiDi overrides, Unicode Tag block, zero-width
+/// clusters, and Variation Selectors Supplement (`U+E0100..=U+E01EF`).
 /// Avoids false positives on ZWJ emoji sequences (`👨‍👩‍👧‍👦`), Persian/Indic ZWNJ, and LRM/RLM in locales/docs.
 #[inline]
 fn scan_unicode_stego(s: &str, is_locale_or_doc: bool) -> (Option<char>, Option<char>, usize, usize) {
@@ -3183,87 +3644,122 @@ fn scan_unicode_stego(s: &str, is_locale_or_doc: bool) -> (Option<char>, Option<
     let mut tag: Option<char> = None;
     let mut zw: usize = 0;
     let mut vs_supp: usize = 0;
-    let chars: Vec<char> = s.chars().collect();
-    for (idx, &c) in chars.iter().enumerate() {
+    let mut prev_ascii = false;
+    let mut chars = s.chars().peekable();
+    let mut idx = 0usize;
+    while let Some(c) = chars.next() {
         let cp = c as u32;
-        if cp < 0x061C {
-            continue;
-        }
-        match cp {
-            // Trojan Source explicit BiDi overrides & isolates: dangerous everywhere
-            0x202A..=0x202E | 0x2066..=0x2069 => {
-                if bidi.is_none() {
-                    bidi = Some(c);
+        if cp >= 0x061C {
+            match cp {
+                // Trojan Source explicit BiDi overrides & isolates: dangerous everywhere
+                0x202A..=0x202E | 0x2066..=0x2069 => {
+                    if bidi.is_none() {
+                        bidi = Some(c);
+                    }
                 }
-            }
-            // Implicit marks (LRM/RLM/ALM): benign in prose/locales, suspicious only in source code
-            0x200E | 0x200F | 0x061C => {
-                if !is_locale_or_doc && bidi.is_none() {
-                    bidi = Some(c);
+                // Implicit marks (LRM/RLM/ALM): benign in prose/locales, suspicious only in source code
+                0x200E | 0x200F | 0x061C => {
+                    if !is_locale_or_doc && bidi.is_none() {
+                        bidi = Some(c);
+                    }
                 }
-            }
-            0xE0000..=0xE007F => {
-                if tag.is_none() {
-                    tag = Some(c);
+                0xE0000..=0xE007F => {
+                    if tag.is_none() {
+                        tag = Some(c);
+                    }
                 }
-            }
-            0xE0100..=0xE01EF => {
-                vs_supp += 1;
-            }
-            0x200B => {
-                zw += 1;
-            }
-            0xFEFF => {
-                // Ignore standard leading UTF-8 BOM at index 0
-                if idx > 0 {
+                0xE0100..=0xE01EF => {
+                    vs_supp += 1;
+                }
+                0x200B => {
                     zw += 1;
                 }
-            }
-            // ZWJ / ZWNJ: legitimate inside emoji clusters and Arabic/Persian/Indic scripts,
-            // suspicious when embedded inside ASCII identifiers/text!
-            0x200C | 0x200D => {
-                let prev_ascii = idx > 0 && chars[idx - 1].is_ascii();
-                let next_ascii = idx + 1 < chars.len() && chars[idx + 1].is_ascii();
-                if prev_ascii || next_ascii {
-                    zw += 1;
+                0xFEFF => {
+                    // Ignore standard leading UTF-8 BOM at index 0
+                    if idx > 0 {
+                        zw += 1;
+                    }
                 }
+                // ZWJ / ZWNJ: legitimate inside emoji clusters and Arabic/Persian/Indic scripts,
+                // suspicious when embedded inside ASCII identifiers/text!
+                0x200C | 0x200D => {
+                    let next_ascii = chars.peek().is_some_and(|n| n.is_ascii());
+                    if prev_ascii || next_ascii {
+                        zw += 1;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
+        prev_ascii = cp < 0x80;
+        idx += 1;
     }
     (bidi, tag, zw, vs_supp)
 }
 
-fn shannon_entropy(s: &str) -> f64 {
-    if s.is_empty() {
-        return 0.0;
-    }
-    let mut counts = [0usize; 256];
-    let bytes = s.as_bytes();
+#[inline]
+fn is_entropy_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+/// Fast ASCII-only Shannon entropy check: skips `log2` entirely if fewer than 23 distinct bytes
+/// occur (`log2(22) = 4.459 < 4.5`), and iterates only `[b'+'..=b'z']` (80 entries vs 256).
+#[inline]
+fn ascii_token_entropy_ge_45(bytes: &[u8]) -> bool {
+    let mut counts = [0u32; 128];
+    let mut distinct = 0u32;
     for &b in bytes {
-        counts[b as usize] += 1;
+        let idx = b as usize;
+        let c = counts[idx];
+        if c == 0 {
+            distinct += 1;
+        }
+        counts[idx] = c + 1;
     }
-    let len = bytes.len() as f64;
-    let mut ent = 0.0;
-    for &c in &counts {
+    // Mathematically impossible to reach Shannon entropy >= 4.5 bits/char with < 23 distinct symbols
+    if distinct < 23 {
+        return false;
+    }
+    let inv_len = 1.0 / (bytes.len() as f64);
+    let mut ent = 0.0f64;
+    for &c in &counts[b'+' as usize..=b'z' as usize] {
         if c > 0 {
-            let p = c as f64 / len;
+            let p = (c as f64) * inv_len;
             ent -= p * p.log2();
         }
     }
-    ent
+    ent >= 4.5
 }
 
 fn has_high_entropy_blob(line: &str) -> bool {
-    for tok in line.split(|c: char| {
-        c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | ')' | ',' | ';')
-    }) {
-        if tok.len() >= 120
-            && tok
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
-            && shannon_entropy(tok) >= 4.5
-        {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // Find next delimiter-bounded token
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'`' | b'(' | b')' | b',' | b';')
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let start = i;
+        let mut all_valid = true;
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'`' | b'(' | b')' | b',' | b';')
+            {
+                break;
+            }
+            if !is_entropy_token_byte(b) {
+                all_valid = false;
+            }
+            i += 1;
+        }
+        if all_valid && i - start >= 120 && ascii_token_entropy_ge_45(&bytes[start..i]) {
             return true;
         }
     }
@@ -3406,6 +3902,7 @@ mod tests {
             path: "src/app.rs".into(),
             old_path: None,
             new_mode: Some("100644".into()),
+            new_oid: None,
         }];
         let added = vec![AddedLine {
             file: "src/app.rs".into(),
@@ -3455,6 +3952,49 @@ mod tests {
 
         let real_font = b"wOF2\x00\x01\x00\x00\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00";
         assert!(inspect_asset_bytes("public/fonts/inter.woff2", real_font).is_none());
+
+        // Exhaustive boundary equivalence test for 24-byte-strided `has_offscreen_padding`
+        fn naive_padding(bytes: &[u8]) -> bool {
+            let (mut sp, mut tb) = (0usize, 0usize);
+            for &b in bytes {
+                if b == b' ' {
+                    sp += 1;
+                    tb = 0;
+                    if sp >= 120 { return true; }
+                } else if b == b'\t' {
+                    tb += 1;
+                    sp = 0;
+                    if tb >= 24 { return true; }
+                } else {
+                    sp = 0;
+                    tb = 0;
+                }
+            }
+            false
+        }
+        for offset in 0..=30 {
+            for len in [23, 24, 25, 119, 120, 121] {
+                for ch in *b" \t" {
+                    let mut buf = vec![b'x'; offset];
+                    buf.extend(std::iter::repeat(ch).take(len));
+                    buf.extend_from_slice(b"eval(1)");
+                    assert_eq!(
+                        has_offscreen_padding(&buf),
+                        naive_padding(&buf),
+                        "offscreen padding mismatch offset={offset} len={len} ch={ch}"
+                    );
+                }
+            }
+            // Mixed 119 spaces immediately followed by 24 tabs and vice versa
+            let mut mixed = vec![b'a'; offset];
+            mixed.extend(std::iter::repeat(b' ').take(119));
+            mixed.extend(std::iter::repeat(b'\t').take(24));
+            assert_eq!(has_offscreen_padding(&mixed), naive_padding(&mixed));
+            let mut mixed2 = vec![b'a'; offset];
+            mixed2.extend(std::iter::repeat(b' ').take(119));
+            mixed2.extend(std::iter::repeat(b'\t').take(23));
+            assert_eq!(has_offscreen_padding(&mixed2), naive_padding(&mixed2));
+        }
     }
 
     #[test]

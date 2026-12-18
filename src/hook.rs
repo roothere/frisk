@@ -63,94 +63,141 @@ pub enum Harness {
     Cursor,
 }
 
-/// Ultra-fast zero-allocation raw-byte prefilter used BEFORE `clap`, `config.toml`, or JSON
-/// parsing. Benign agent shell commands (`ls`, `rg`, `git status`, `cargo test`) exit 0
-/// immediately, while clone/fetch/pull/merge/rebase/submodule/pkg-manager/evasion commands pass.
+const HOOK_TRIGGERS: &[&[u8]] = &[
+    b"clone",
+    b"fetch",
+    b"pull",
+    b"merge",
+    b"rebase",
+    b"reset",
+    b"checkout",
+    b"switch",
+    b"submodule",
+    b"ls-remote",
+    b"archive",
+    b"sync",
+    b"gist",
+    b"git_",
+    b"ssh_askpass",
+    b" -c",
+    b"core.",
+    b"alias.",
+    b"credential.",
+    b"diff.",
+    b"difftool.",
+    b"filter.",
+    b"protocol.",
+    b"init.",
+    b"gpg.",
+    b"include.",
+    b"includeif.",
+    b"uploadpack.",
+    b"ssh.",
+    b"merge.",
+    b"mergetool.",
+    b"sequence.",
+    b"remote.",
+    b"--config",
+    b"--exec-path",
+    b"--upload-pack",
+    b"--template",
+    b"--bundle-uri",
+    b"--remote",
+    b"--exec",
+    b"git+",
+    b"github:",
+    b"github.com/",
+    b"degit",
+    b"giget",
+    b"/archive/",
+    b"/tarball",
+    b"/zipball",
+    b"codeload.github.com",
+    b"--git",
+    b"fetch_head",
+    b"origin/",
+    b"upstream/",
+    b"\\u00",
+    b"npm",
+    b"pnpm",
+    b"yarn",
+    b"bun",
+    b"pip",
+    b"uv",
+    b"poetry",
+    b"pdm",
+    b"''",
+    b"\"\"",
+    b"^",
+    b"$(",
+    b"`",
+    b" -e ",
+    b" -ec ",
+    b" -en",
+    b"-enc",
+    b"encodedcommand",
+    b"base64",
+    b"eval",
+    b"iex",
+    b"invoke-expression",
+    b"xargs",
+];
+
+const _: () = assert!(HOOK_TRIGGERS.len() <= 128);
+
+const fn build_first_byte_mask() -> [u128; 256] {
+    let mut table = [0u128; 256];
+    let mut i = 0;
+    while i < HOOK_TRIGGERS.len() {
+        let b = HOOK_TRIGGERS[i][0];
+        let bit = 1u128 << i;
+        table[b as usize] |= bit;
+        if b >= b'a' && b <= b'z' {
+            table[(b - 32) as usize] |= bit;
+        }
+        i += 1;
+    }
+    table
+}
+
+const HOOK_FIRST_BYTE_MASK: [u128; 256] = build_first_byte_mask();
+
+#[inline(always)]
+fn eq_ascii_ci_tail(slice: &[u8], needle_lower: &[u8]) -> bool {
+    let mut j = 0;
+    while j < needle_lower.len() {
+        if slice[j].to_ascii_lowercase() != needle_lower[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Ultra-fast zero-allocation single-pass raw-byte prefilter used BEFORE `clap`, `config.toml`,
+/// or JSON parsing. Uses a compile-time 256-entry first-byte bitmask so benign agent commands
+/// scan `bytes` ONCE with zero heap allocations and zero init cost.
 #[inline]
 pub fn raw_payload_may_need_inspection(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
+    let len = bytes.len();
+    if len == 0 {
         return false;
     }
-    const TRIGGERS: &[&[u8]] = &[
-        b"clone",
-        b"fetch",
-        b"pull",
-        b"merge",
-        b"rebase",
-        b"reset",
-        b"checkout",
-        b"switch",
-        b"submodule",
-        b"ls-remote",
-        b"archive",
-        b"sync",
-        b"gist",
-        b"git_",
-        b"ssh_askpass",
-        b" -c",
-        b"core.",
-        b"alias.",
-        b"credential.",
-        b"diff.",
-        b"difftool.",
-        b"filter.",
-        b"protocol.",
-        b"init.",
-        b"gpg.",
-        b"include.",
-        b"includeif.",
-        b"uploadpack.",
-        b"ssh.",
-        b"merge.",
-        b"mergetool.",
-        b"sequence.",
-        b"remote.",
-        b"--config",
-        b"--exec-path",
-        b"--upload-pack",
-        b"--template",
-        b"--bundle-uri",
-        b"--remote",
-        b"--exec",
-        b"git+",
-        b"github:",
-        b"github.com/",
-        b"degit",
-        b"giget",
-        b"/archive/",
-        b"/tarball",
-        b"/zipball",
-        b"codeload.github.com",
-        b"--git",
-        b"fetch_head",
-        b"origin/",
-        b"upstream/",
-        b"\\u00",
-        b"npm",
-        b"pnpm",
-        b"yarn",
-        b"bun",
-        b"pip",
-        b"uv",
-        b"poetry",
-        b"pdm",
-        b"''",
-        b"\"\"",
-        b"^",
-        b"$(",
-        b"`",
-        b" -e ",
-        b" -ec ",
-        b" -en",
-        b"-enc",
-        b"encodedcommand",
-        b"base64",
-        b"eval",
-        b"iex",
-        b"invoke-expression",
-        b"xargs",
-    ];
-    TRIGGERS.iter().any(|t| contains_ascii_ci(bytes, t))
+    let mut i = 0;
+    while i < len {
+        let mut mask = HOOK_FIRST_BYTE_MASK[bytes[i] as usize];
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let needle = HOOK_TRIGGERS[idx];
+            let nlen = needle.len();
+            if i + nlen <= len && eq_ascii_ci_tail(&bytes[i + 1..i + nlen], &needle[1..]) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Runs the `PreToolUse` / `BeforeTool` / `beforeShellExecution` hook reading tool-call JSON
@@ -2419,5 +2466,51 @@ mod tests {
             arr2[1]["hooks"][0]["command"],
             "frisk hook --harness claude --strict"
         );
+    }
+
+    #[test]
+    fn fast_bitmask_prefilter_matches_linear_triggers_identically() {
+        let long_x = b"x".repeat(4096);
+        let samples: &[&[u8]] = &[
+            b"",
+            b"cargo test --workspace",
+            b"git status --short",
+            b"CLONE",
+            b"gIt ClOnE https://github.com/a/b",
+            b"echo ^",
+            b"echo `id`",
+            b"echo $(whoami)",
+            b"echo foo '' bar",
+            b"echo foo \"\" bar",
+            b"pwsh -ENC abc",
+            b" -c core.sshCommand=evil",
+            b"almost_clon",
+            long_x.as_slice(),
+            b"trailing_xargs",
+            b"GITHUB.COM/org/repo",
+            b"\\u0063lone",
+        ];
+        // Also check EVERY individual trigger in lowercase, uppercase, and embedded at start/end
+        let mut corpus: Vec<Vec<u8>> = samples.iter().map(|s| s.to_vec()).collect();
+        for &t in HOOK_TRIGGERS {
+            corpus.push(t.to_vec());
+            corpus.push(t.to_ascii_uppercase());
+            let mut padded = b"prefix_".to_vec();
+            padded.extend_from_slice(t);
+            corpus.push(padded);
+            if t.len() > 1 {
+                corpus.push(t[..t.len() - 1].to_vec());
+            }
+        }
+        for input in &corpus {
+            let expected = HOOK_TRIGGERS.iter().any(|t| contains_ascii_ci(input, t));
+            let actual = raw_payload_may_need_inspection(input);
+            assert_eq!(
+                actual,
+                expected,
+                "bitmask mismatch on {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
     }
 }
