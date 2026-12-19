@@ -555,6 +555,67 @@ const HOOKS: [AgentHook; 3] = [
     },
 ];
 
+fn parse_frisk_hook_command<'a>(command: &'a str, expected_harness: &str) -> Option<Option<&'a str>> {
+    let trimmed = command.trim();
+    let (bin, rest) = if let Some(quote) = trimmed.chars().next().filter(|c| matches!(c, '"' | '\''))
+    {
+        let after_open = &trimmed[quote.len_utf8()..];
+        let close = after_open.find(quote)?;
+        let bin = &after_open[..close];
+        let rest = &after_open[close + quote.len_utf8()..];
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        (bin, rest)
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+            None => (trimmed, ""),
+        }
+    };
+
+    let bin_name = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
+    if !(bin_name.eq_ignore_ascii_case("frisk") || bin_name.eq_ignore_ascii_case("frisk.exe")) {
+        return None;
+    }
+
+    let mut args = rest.split_whitespace();
+    if args.next() != Some("hook") {
+        return None;
+    }
+
+    let mut seen_harness = false;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--strict" | "--no-github-meta" => {}
+            "--harness" => {
+                if seen_harness {
+                    return None;
+                }
+                let harness = args.next()?;
+                if harness != expected_harness && harness != "auto" {
+                    return None;
+                }
+                seen_harness = true;
+            }
+            _ if arg.starts_with("--harness=") => {
+                if seen_harness {
+                    return None;
+                }
+                let harness = &arg["--harness=".len()..];
+                if harness != expected_harness && harness != "auto" {
+                    return None;
+                }
+                seen_harness = true;
+            }
+            _ => return None,
+        }
+    }
+
+    let explicit_path = (bin.contains('/') || bin.contains('\\')).then_some(bin);
+    Some(explicit_path)
+}
+
 fn check_hook(home: Option<&Path>, hook: &AgentHook, frisk_on_path: bool) -> DoctorCheck {
     let path = home.map(|home| home.join(hook.file));
     let details = json!({"path": path.as_deref().map(display_path), "event": hook.event});
@@ -587,40 +648,45 @@ fn check_hook(home: Option<&Path>, hook: &AgentHook, frisk_on_path: bool) -> Doc
     {
         return invalid();
     }
-    let registered = settings["hooks"][hook.event]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|entry| {
-            let matches_command = |item: &Value| {
-                if item["enabled"] == false {
-                    return false;
+    let mut registered = false;
+    let mut binary_ready = false;
+    let mut inspect_item = |item: &Value| {
+        if item["enabled"] == false {
+            return;
+        }
+        let Some(command) = item["command"].as_str() else {
+            return;
+        };
+        if let Some(explicit_path) = parse_frisk_hook_command(command, hook.name) {
+            registered = true;
+            let resolved = explicit_path.map_or(frisk_on_path, |p| Path::new(p).is_file());
+            if resolved {
+                binary_ready = true;
+            }
+        }
+    };
+    for entry in settings["hooks"][hook.event].as_array().into_iter().flatten() {
+        let Some(matcher) = hook.matcher else {
+            inspect_item(entry);
+            continue;
+        };
+        let actual = &entry["matcher"];
+        let matcher_ok = actual.is_null()
+            || actual.as_str().is_some_and(|s| {
+                s.is_empty() || s == "*" || s.split('|').any(|part| part.trim() == matcher)
+            });
+        if matcher_ok {
+            for item in entry["hooks"].as_array().into_iter().flatten() {
+                if item["type"] == "command" {
+                    inspect_item(item);
                 }
-                let Some(command) = item["command"].as_str() else {
-                    return false;
-                };
-                let mut args = command.split_whitespace();
-                matches!(args.next(), Some("frisk" | "frisk.exe"))
-                    && args.next() == Some("hook")
-                    && args.next() == Some("--harness")
-                    && args.next() == Some(hook.name)
-                    && args.all(|arg| matches!(arg, "--strict" | "--no-github-meta"))
-            };
-            let Some(matcher) = hook.matcher else {
-                return matches_command(entry);
-            };
-            let actual = &entry["matcher"];
-            (actual.is_null() || matches!(actual.as_str(), Some("" | "*")) || actual == matcher)
-                && entry["hooks"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|item| item["type"] == "command" && matches_command(item))
-        });
+            }
+        }
+    }
     if !registered {
         return DoctorCheck::new(hook.name, "missing", details).hint(hook.install_hint);
     }
-    if !frisk_on_path {
+    if !binary_ready {
         return DoctorCheck::new(hook.name, "unavailable", details)
             .hint("Add frisk to PATH for this agent.");
     }
@@ -726,6 +792,58 @@ mod tests {
             fs::write(&path, "{").unwrap();
             assert_eq!(check_hook(Some(home.path()), &hook, true).status, "invalid");
         }
+        // Claude Code PowerShell-aware matcher (`Bash|PowerShell`) written by `install-hooks --claude`
+        let claude_path = home.path().join(HOOKS[0].file);
+        fs::write(
+            &claude_path,
+            json!({"hooks":{"PreToolUse":[{"matcher":"Bash|PowerShell","hooks":[{"type":"command","command":"frisk hook --harness claude"}]}]}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(check_hook(Some(home.path()), &HOOKS[0], true).status, "ok");
+        // Default auto-harness invocation (`frisk hook`) and `--harness=<name>` syntax
+        for cmd in [
+            "frisk hook",
+            "frisk hook --strict",
+            "frisk hook --harness=claude",
+            "frisk hook --harness auto",
+        ] {
+            fs::write(
+                &claude_path,
+                json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":cmd}]}]}}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                check_hook(Some(home.path()), &HOOKS[0], true).status,
+                "ok",
+                "expected ok for command `{cmd}`"
+            );
+        }
+        // Mismatched harness flag is rejected
+        fs::write(
+            &claude_path,
+            json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"frisk hook --harness gemini"}]}]}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            check_hook(Some(home.path()), &HOOKS[0], true).status,
+            "missing"
+        );
+        // Explicit path to frisk binary resolves even when PATH does not contain frisk
+        let fake_bin = home.path().join("bin").join("frisk.exe");
+        fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
+        fs::write(&fake_bin, "").unwrap();
+        let explicit_cmd = format!("\"{}\" hook", fake_bin.display());
+        fs::write(
+            &claude_path,
+            json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":explicit_cmd}]}]}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(check_hook(Some(home.path()), &HOOKS[0], false).status, "ok");
+        fs::remove_file(&fake_bin).unwrap();
+        assert_eq!(
+            check_hook(Some(home.path()), &HOOKS[0], false).status,
+            "unavailable"
+        );
     }
 
     #[test]

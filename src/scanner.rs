@@ -2657,19 +2657,18 @@ fn run_range_scan_pipeline(
 
                 let (payload_f, trunc, lock_url_f, ext_f) =
                     std::thread::scope(|s3| -> anyhow::Result<_> {
-                        let ext_h = if opts.run_external
-                            && (!wf_refs.is_empty() || !lock_refs.is_empty())
-                        {
-                            Some(s3.spawn(|| {
-                                external::run_external_scanners_from_blobs(&wf_refs, &lock_refs)
-                            }))
-                        } else {
-                            None
-                        };
-                        let lock_url_f = external::scan_lockfile_untrusted_urls_blobs(&lock_refs);
+                        let dep_h = (!wf_refs.is_empty() || !lock_refs.is_empty()).then(|| {
+                            s3.spawn(|| {
+                                external::audit_dependency_blobs(
+                                    &wf_refs,
+                                    &lock_refs,
+                                    opts.run_external,
+                                )
+                            })
+                        });
 
                         // Join primary diff stream and IMMEDIATELY run anti-stuffing pass ONLY on high-priority
-                        // files not already completely scanned in pass 1 — overlapping with `ext_h`!
+                        // files not already completely scanned in pass 1 — overlapping with `dep_h`!
                         let (mut payload_f, trunc, completed_files) = diff_h
                             .join()
                             .map_err(|_| anyhow::anyhow!("diff worker stopped"))??;
@@ -2712,8 +2711,8 @@ fn run_range_scan_pipeline(
                             }
                         }
 
-                        let ext_f = ext_h.and_then(|h| h.join().ok()).unwrap_or_default();
-                        Ok((payload_f, trunc, lock_url_f, ext_f))
+                        let dep_f = dep_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                        Ok((payload_f, trunc, Vec::new(), dep_f))
                     })?;
 
                 let mut asset_f = match asset_h {

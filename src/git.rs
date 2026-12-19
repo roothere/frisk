@@ -412,7 +412,30 @@ fn is_safe_full_ref(name: &str) -> bool {
 /// when a loose ref file exists.
 pub fn resolve_ref_sha_fast(repo: &Path, ref_name: &str) -> Option<String> {
     let git_dir = resolve_git_dir(repo)?;
-    let common_dir = resolve_common_dir(&git_dir);
+    resolve_ref_sha_in_git_dir(&git_dir, ref_name)
+}
+
+/// Pure-Rust zero-subprocess lookup for `HEAD`'s commit OID (supports `.git/` directories,
+/// worktree/submodule `.git` files, and bare repositories). Returns `None` on unborn branches
+/// or exotic ref backends so callers can fall back to `git rev-parse HEAD`.
+pub fn resolve_head_sha_fast(repo: &Path) -> Option<String> {
+    let git_dir = resolve_git_dir(repo).or_else(|| {
+        (repo.join("HEAD").is_file()
+            && repo.join("objects").is_dir()
+            && repo.join("refs").is_dir())
+        .then(|| repo.to_path_buf())
+    })?;
+    let head_raw = read_git_metadata(&git_dir.join("HEAD"), MAX_REF_BYTES).ok()?;
+    let head_line = head_raw.lines().next()?.trim();
+    if is_hex_oid(head_line) {
+        return Some(head_line.to_ascii_lowercase());
+    }
+    let head_ref = head_line.strip_prefix("ref:")?.trim();
+    resolve_ref_sha_in_git_dir(&git_dir, head_ref)
+}
+
+fn resolve_ref_sha_in_git_dir(git_dir: &Path, ref_name: &str) -> Option<String> {
+    let common_dir = resolve_common_dir(git_dir);
     let mut full_ref = if ref_name.starts_with("refs/") {
         ref_name.to_string()
     } else {

@@ -113,6 +113,13 @@ fn resolve_existing_local_git_repo(raw_url: &str) -> Option<PathBuf> {
         PathBuf::from(trimmed)
     };
     let dot_git = path.join(".git");
+    if dot_git.is_dir()
+        && dot_git.join("objects").is_dir()
+        && dot_git.join("refs").is_dir()
+        && is_valid_git_head_file(&dot_git.join("HEAD"))
+    {
+        return Some(path);
+    }
     let bare =
         path.join("HEAD").is_file() && path.join("objects").is_dir() && path.join("refs").is_dir();
     if !(dot_git.is_dir() || dot_git.is_file() || bare) {
@@ -124,6 +131,17 @@ fn resolve_existing_local_git_repo(raw_url: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn is_valid_git_head_file(head_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(head_path) else {
+        return false;
+    };
+    let Some(line) = raw.lines().next().map(str::trim) else {
+        return false;
+    };
+    line.starts_with("ref: refs/")
+        || ((line.len() == 40 || line.len() == 64) && line.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn decode_file_path(path: &str) -> Option<String> {
@@ -356,7 +374,10 @@ fn audit_quarantined_repo(
     github_meta_status: String,
     start: Instant,
 ) -> Result<CloneAuditReport> {
-    let head_oid = git::rev_parse(quarantine_dir, "HEAD")?;
+    let head_oid = match git::resolve_head_sha_fast(quarantine_dir) {
+        Some(oid) => oid,
+        None => git::rev_parse(quarantine_dir, "HEAD")?,
+    };
     let tree = git::ls_tree(quarantine_dir, &head_oid)?;
 
     let custom_rules = config::load_custom_rules_cached();
