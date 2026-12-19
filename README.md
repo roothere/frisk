@@ -35,7 +35,7 @@
 **`dcg`** stops AI coding agents from *destroying* your machine (`rm -rf`, `git reset --hard`).
 **`frisk`** stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git fetch`/`pull`, `npm install owner/repo`).
 
-One single ~4.9 MB Rust binary using your existing `git`. **No LLM required. Not a sandbox.**
+One single ~5.5 MB Rust binary using your existing `git`. **No LLM required. Not a sandbox.**
 
 > **Trust contract:** **`GREEN` means no known indicator was found — not that a repository is guaranteed safe.** `frisk` is a fast deterministic static/heuristic gate; pair it with OS isolation, `dcg`, and `pmg`. See [SECURITY.md](SECURITY.md).
 
@@ -70,23 +70,27 @@ In plain English:
 ## For Humans (CLI & Hooks)
 
 ### Automatic Agent Hooks (`frisk install-hooks`)
-Native hook installers for **Claude Code** (`PreToolUse`), **Gemini CLI** (`BeforeTool`), and **Cursor** (`beforeShellExecution`):
+Native hook installers for **7 AI coding harnesses** — **Claude Code** (`PreToolUse`, `Bash|PowerShell`), **Gemini CLI** (`BeforeTool`), **Cursor** (`beforeShellExecution`), **Codex CLI** (`PreToolUse`), **Windsurf Cascade** (`pre_run_command`), **GitHub Copilot CLI** (`preToolUse`), and **Kiro CLI** (`PreToolUse`):
 
 ```bash
 # Preview changes without modifying any files
 frisk install-hooks --all-agents --dry-run
 
-# Install once (supports --claude, --gemini, --cursor, --strict)
+# Install once (supports --claude, --gemini, --cursor, --codex, --windsurf, --copilot, --kiro, --strict)
 frisk install-hooks --all-agents
+
+# Verify Git, local config, optional scanners, and installed hooks
+frisk doctor
 ```
 
 ### Daily CLI Commands
 ```bash
 frisk init --root /path/to/oss-repos            # Auto-detect your GitHub handle (auto-skips own repos)
-frisk clone --audit-only https://github.com/o/r # Quarantine audit without checking out any files
+frisk doctor [--online] [--json]                # Check Git, config, rules, scanners, and agent hooks
+frisk clone --audit-only https://github.com/o/r # Quarantine audit without checking out any files (--sarif supported)
 frisk clone https://github.com/o/r ./dest       # Audit in quarantine -> promote to ./dest only if clean
-frisk check                                     # Parallel pre-pull audit across all tracked OSS clones
-frisk inspect <repo> --diff                     # Sanitized findings + flagged diff
+frisk check [--sarif]                           # Parallel pre-pull audit across all tracked OSS clones
+frisk inspect <repo> --diff                     # Sanitized findings + flagged diff (--sarif supported)
 frisk pull --green                              # Fast-forward GREEN repos only (hooks disabled + SHA ledger)
 frisk undo --last                               # Instant rollback via local SHA ledger
 ```
@@ -129,11 +133,11 @@ Full rule catalog with examples and rule codes: **[docs/detections.md](docs/dete
 
 | Layer | What It Catches |
 |---|---|
-| **1. Time & Reputation** | Server-observed GitHub `pushed_at` cooldown (immune to `GIT_AUTHOR_DATE` backdating), committer+author timestamp check, `<7d` fresh repo, `disabled` repo, star-farm velocity anomaly |
+| **1. Time & Reputation** | Server-observed GitHub `pushed_at` cooldown (immune to `GIT_AUTHOR_DATE` backdating), committer+author timestamp check, `<7d` fresh repo, `disabled`/`archived` status, star-farm velocity anomaly (5m public cache) |
 | **2. Identity & History** | `FORCE_PUSH_OR_DIVERGED`, `FIRST_TIME_AUTHOR` (vs 500-commit history), `SIGNATURE_DROP` |
-| **3. Dev, IDE & AI Surfaces** | `.vscode/tasks.json` & `settings.json` RCE, `.devcontainer`, `.cargo/config.toml`, `.npmrc`, `.envrc`, `CMakeLists.txt`, MSBuild `<Exec>`, Unity `Editor/*.cs`, `pyproject.toml`, `.gitattributes`, submodules, escaping symlinks, compiled binaries, and **all 2026 AI configs** (`.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.agents/`, `.opencode/`, `.kiro/`, `.roo/`, `.windsurf/`, `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `opencode.json`, `copilot-instructions.md`, `.mcp.json`) |
-| **4. Payloads, Stego & Lockfiles** | Off-screen whitespace payloads, 4 KiB magic-byte check on fake `.woff2`/`.png`/`.ttf` assets, JS `_0x` / `Buffer.from` / `vm.runInContext` / Python `__import__`/`pickle`, **AI-CLI yolo-mode weaponization** (`claude --dangerously-skip-permissions`, `gemini --yolo`), **Shai-Hulud cred harvesters** (`~/.npmrc`, `~/.config/gh`, `~/.kube/config`, `trufflehog`), **CamoLeak Markdown image beacons**, Unicode Tag / Variation Selector / BiDi Trojan Source smuggling, native GitHub Actions `pull_request_target` & expression injection checks, `package.json` lifecycle hooks & `bin` shadowing, plus untrusted URLs/registries across 11 lockfile formats |
-| **5. Private Rules & Threat Intel** | Local `~/.config/frisk/rules.toml` (never public) + built-in OSV.dev batch API (`MAL-*` → `RED`) + optional `zizmor` / `osv-scanner` (`--external`) + optional BYO-LLM `frisk explain` |
+| **3. Dev, IDE, Archive & AI Surfaces** | `.vscode/tasks.json` & `settings.json` RCE, Zed / JetBrains `.idea/` / Neovim editor payloads, `mise` / `flake.nix` / `justfile` task runners, Python startup hooks (`sitecustomize.py`, `conftest.py`, `noxfile.py`), `.devcontainer`, `.cargo/config.toml`, `.npmrc`, `.envrc`, `CMakeLists.txt`, MSBuild `<Exec>`, Unity `Editor/*.cs`, `pyproject.toml`, `.gitattributes`, content-verified `.gitmodules`, escaping symlinks, compiled binaries, **pure-Rust ZIP metadata audit** (ZipSlip / header mismatch / disguised executables), and **all 2026 AI configs** (`.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.agents/`, `.opencode/`, `.kiro/`, `.roo/`, `.windsurf/`, `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `opencode.json`, `copilot-instructions.md`, `.mcp.json`) |
+| **4. Payloads, Stego & Lockfiles** | Off-screen whitespace payloads, 4 KiB magic-byte check on fake `.woff2`/`.png`/`.ttf` assets, JS `_0x` / `Buffer.from` / `vm.runInContext` / PowerShell / Python `__import__`/`pickle`, **AI-CLI yolo-mode weaponization** (`claude --dangerously-skip-permissions`, `gemini --yolo`), **Shai-Hulud cred harvesters** & CI `/proc/*/mem` secret dumps, **CamoLeak Markdown image beacons** & reference secrets, Unicode Tag / Variation Selector / Hangul-Braille filler / BiDi Trojan Source smuggling, native GitHub Actions `pull_request_target` & expression injection checks, `package.json` lifecycle hooks & `bin` shadowing, plus offline lockfile auditing (untrusted URLs/registries, tarball package substitution, missing `integrity`, escaping `file:`/`path` deps, external override/lifecycle correlation) across 11 lockfile formats |
+| **5. Private Rules, Policy & Threat Intel** | Local `~/.config/frisk/rules.toml` (never public) + strictly local `[policy]` suppressions (never hides `RED`, ignores repo-local configs) + built-in OSV.dev batch API (npm/pnpm/Yarn/Bun/Cargo/Python/Composer/Bundler; `MAL-*` → `RED`) + optional `zizmor` / `osv-scanner` (`--external`) + SARIF 2.1.0 output (`--sarif`) + optional BYO-LLM `frisk explain` |
 
 ---
 
@@ -157,10 +161,10 @@ Download your platform archive and `SHA256SUMS.txt` from [GitHub Releases](https
 ```bash
 # Linux / macOS
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf frisk-v0.2.1-<target>.tar.gz
+tar -xzf frisk-v0.3.0-<target>.tar.gz
 
 # Windows (PowerShell)
-Get-FileHash frisk-v0.2.1-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash frisk-v0.3.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
 ### Option 2 — Build From Source (Rust 1.80+)
@@ -171,7 +175,7 @@ cargo install --path . --locked
 ```
 
 <details>
-<summary><strong>Private Custom Rules &amp; Exit Codes</strong></summary>
+<summary><strong>Private Custom Rules, Local Policy &amp; Exit Codes</strong></summary>
 
 Add private local regex rules in `~/.config/frisk/rules.toml` (invisible to attackers inspecting public source):
 
@@ -183,10 +187,18 @@ pattern = "evil-c2\\.example"
 title = "Matched private threat-intel rule"
 ```
 
+Suppress known non-critical noise strictly from your local `~/.config/frisk/config.toml` (`RED` findings and incomplete-scan warnings can never be suppressed, and repo-local config/ignore files are never honored):
+
+```toml
+[policy]
+allow_codes = ["AI_AGENT_CONFIG_PRESENT"]
+ignore_paths = ["fixtures/"]
+```
+
 | Mode | Exit `0` | Exit `2` | Exit `3` |
 |---|---|---|---|
 | CLI (`check`, `inspect`, `clone`) | `GREEN` / `UP_TO_DATE` / cloned | `YELLOW` warning | `RED` critical / blocked |
-| Hook (`frisk hook`) | Pass-through OR structured JSON `deny` on stdout (Claude/Gemini/Cursor spec) | Fallback block without JSON | — |
+| Hook (`frisk hook`) | Pass-through OR structured JSON `deny` on stdout (Claude/Gemini/Cursor/Codex/Copilot/Kiro) | Fallback / Windsurf block | — |
 
 </details>
 

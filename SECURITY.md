@@ -11,11 +11,11 @@
 
 By default, `frisk` contacts only:
 1. The target Git remote you (or your agent) explicitly asked to clone or fetch.
-2. `https://api.github.com/repos/<owner>/<repo>` (4s timeout) for GitHub repository age / server-observed `pushed_at` / star-farm signals (disable with `--no-github-meta`).
-3. `https://api.osv.dev/v1/querybatch` only when `--external` / `external_scanners = true` is enabled.
+2. `https://api.github.com/repos/<owner>/<repo>` (4s timeout, 5m local cache) for GitHub repository age / server-observed `pushed_at` / star-farm signals (disable with `--no-github-meta`).
+3. `https://api.osv.dev/v1/querybatch` only when `--external` / `external_scanners = true` is enabled (and `api.github.com/rate_limit` / `api.osv.dev` only when you explicitly pass `frisk doctor --online`).
 4. Your configured OpenAI-compatible endpoint only when you explicitly run `frisk explain`.
 
-No telemetry, analytics, or third-party cloud uploads exist.
+No telemetry, analytics, or third-party cloud uploads exist. Policy suppressions (`[policy]`) are read strictly from your local `config.toml`; untrusted repositories cannot suppress findings via repo-local configs or `.friskignore`.
 
 ## Reporting Bypasses or Vulnerabilities
 
