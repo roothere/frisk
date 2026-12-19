@@ -219,6 +219,253 @@ fn range_scan_distinguishes_ahead_diverged_and_detached_heads() {
 }
 
 #[test]
+fn doctor_json_uses_local_defaults_and_reports_broken_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    let run = || {
+        Command::new(bin())
+            .env("FRISK_DATA_DIR", temp.path())
+            .arg("--config")
+            .arg(&config)
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(first.status.success());
+    let report: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let check = |name| {
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["ready"], true);
+    assert_eq!(check("git")["status"], "ok");
+    assert!(check("git")["version"]
+        .as_str()
+        .unwrap()
+        .starts_with("git version "));
+    assert_eq!(check("config")["status"], "missing");
+    assert_eq!(
+        check("config")["cooldown_hours"],
+        Config::default().cooldown_hours
+    );
+    assert_eq!(check("config")["external_scanners"], false);
+    assert_eq!(check("rules")["custom_rule_count"], 0);
+    assert!(!report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "github_api" || c["name"] == "osv_api"));
+    assert!(!config.exists());
+
+    fs::write(&config, "roots = [\n").unwrap();
+    fs::write(
+        temp.path().join("rules.toml"),
+        r#"
+[[rules]]
+code = "VALID_RULE"
+severity = "info"
+pattern = "marker"
+title = "test"
+[[rules]]
+code = "INVALID_RULE"
+severity = "yellow"
+pattern = "("
+title = "test"
+"#,
+    )
+    .unwrap();
+    let second = run();
+    assert_eq!(second.status.code(), Some(1));
+    assert!(second.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(report["ready"], false);
+    let checks = report["checks"].as_array().unwrap();
+    let config = checks.iter().find(|c| c["name"] == "config").unwrap();
+    let rules = checks.iter().find(|c| c["name"] == "rules").unwrap();
+    assert_eq!(config["valid"], false);
+    assert!(config["hint"].is_string());
+    assert_eq!(rules["custom_rule_count"], 1);
+    assert_eq!(rules["invalid_rule_count"], 1);
+    assert_eq!(rules["status"], "invalid");
+}
+
+#[test]
+fn sarif_cli_reports_findings_and_traces_local_policy() {
+    let fx = RepoFixture::new("sarif-tool");
+    fs::write(
+        fx.data_dir.join("rules.toml"),
+        r#"
+[[rules]]
+code = "TEST_RED"
+severity = "red"
+pattern = "frisk-test-red"
+title = "Inert red fixture"
+[[rules]]
+code = "TEST_YELLOW"
+severity = "yellow"
+pattern = "frisk-test-yellow"
+title = "Inert yellow fixture"
+[[rules]]
+code = "TEST_INFO"
+severity = "info"
+pattern = "frisk-test-info"
+title = "Inert info fixture"
+"#,
+    )
+    .unwrap();
+    let repo_policy = "[policy]\nallow_codes = ['TEST_RED', 'TEST_YELLOW', 'TEST_INFO']\n";
+    fs::write(fx.upstream_work.join(".friskignore"), repo_policy).unwrap();
+    fs::write(fx.upstream_work.join("config.toml"), repo_policy).unwrap();
+    fs::write(
+        fx.upstream_work.join("source #.js"),
+        "'frisk-test-red';\n'frisk-test-info';\n",
+    )
+    .unwrap();
+    fs::write(
+        fx.upstream_work.join("fixture.js"),
+        "'frisk-test-yellow';\n",
+    )
+    .unwrap();
+    git_ok(&fx.upstream_work, &["add", "."], &[]);
+    git_ok(
+        &fx.upstream_work,
+        &["commit", "-m", "test finding formats"],
+        &[],
+    );
+    git_ok(
+        &fx.local_clone,
+        &[
+            "fetch",
+            fx.upstream_work.to_str().unwrap(),
+            "main:refs/remotes/origin/main",
+        ],
+        &[],
+    );
+
+    let audit_args = [
+        "clone",
+        "--audit-only",
+        "--no-github-meta",
+        fx.upstream_work.to_str().unwrap(),
+    ];
+    for mut args in [
+        audit_args.to_vec(),
+        vec!["check", "--no-fetch"],
+        vec!["inspect", "sarif-tool", "--no-fetch"],
+    ] {
+        args.push("--sarif");
+        let out = fx.frisk(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(log["version"], "2.1.0");
+        assert!(log["$schema"].as_str().unwrap().contains("sarif-2.1.0"));
+        let run = &log["runs"][0];
+        assert_eq!(run["tool"]["driver"]["name"], "frisk");
+        assert_eq!(run["invocations"][0]["executionSuccessful"], true);
+        let results = run["results"].as_array().unwrap();
+        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+        for (code, level) in [
+            ("TEST_RED", "error"),
+            ("TEST_YELLOW", "warning"),
+            ("TEST_INFO", "note"),
+        ] {
+            let result = results.iter().find(|r| r["ruleId"] == code).expect(code);
+            assert_eq!(result["level"], level);
+            assert_eq!(rules.iter().filter(|r| r["id"] == code).count(), 1);
+            if code == "TEST_RED" {
+                let loc = &result["locations"][0]["physicalLocation"];
+                assert_eq!(loc["artifactLocation"]["uri"], "source%20%23.js", "{args:?}: {result}");
+                assert_eq!(loc["region"]["startLine"], 1);
+            }
+        }
+        assert!(run["properties"]["friskPolicySuppressions"].is_null());
+    }
+
+    let local_config = fx.data_dir.join("triage.toml");
+    fs::write(&local_config, "[policy]\nallow_codes = ['TEST_INFO', 'TEST_RED']\nignore_paths = ['fixture.js', 'source #.js']\n").unwrap();
+    let mut ordered = audit_args.to_vec();
+    ordered.extend(["--config", local_config.to_str().unwrap(), "--sarif"]);
+    let filtered = fx.frisk(&ordered);
+    assert_eq!(filtered.status.code(), Some(3));
+    let log: Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    let run = &log["runs"][0];
+    let alerts = run["results"].as_array().unwrap();
+    assert!(alerts.iter().any(|r| r["ruleId"] == "TEST_RED"));
+    assert!(!alerts
+        .iter()
+        .any(|r| r["ruleId"] == "TEST_INFO" || r["ruleId"] == "TEST_YELLOW"));
+    let suppressed = run["properties"]["friskPolicySuppressions"]
+        .as_array()
+        .unwrap();
+    for (code, match_type) in [
+        ("TEST_INFO", "allow_codes"),
+        ("TEST_YELLOW", "ignore_paths"),
+    ] {
+        let entry = suppressed.iter().find(|r| r["ruleId"] == code).unwrap();
+        assert!(entry["suppressions"][0]["justification"]
+            .as_str()
+            .unwrap()
+            .contains(match_type));
+    }
+
+    let local_only = fx.upstream_work.join("config.toml");
+    let mut repo_config_args = audit_args.to_vec();
+    repo_config_args.extend(["--config", local_only.to_str().unwrap(), "--sarif"]);
+    assert_eq!(fx.frisk(&repo_config_args).status.code(), Some(1));
+    let mut json_args = audit_args.to_vec();
+    json_args.extend(["--config", local_config.to_str().unwrap(), "--json"]);
+    let json_report = fx.frisk(&json_args);
+    assert_eq!(json_report.status.code(), Some(3));
+    let json_report: Value = serde_json::from_slice(&json_report.stdout).unwrap();
+    assert_eq!(json_report["risk"], "red");
+    assert!(json_report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["code"] == "TEST_YELLOW"));
+    assert!(json_report["runs"].is_null());
+}
+
+#[test]
+fn sarif_empty_workspace_and_cli_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let frisk = |args: &[&str]| {
+        Command::new(bin())
+            .env("FRISK_DATA_DIR", tmp.path())
+            .arg("--config")
+            .arg(tmp.path().join("config.toml"))
+            .arg("--root")
+            .arg(tmp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let empty = frisk(&["check", "--no-fetch", "--sarif"]);
+    assert!(empty.status.success());
+    let report: Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert_eq!(report["runs"][0]["results"], json!([]));
+    for args in [
+        vec!["check", "--json", "--sarif"],
+        vec!["clone", "ignored", "--sarif"],
+    ] {
+        let output = frisk(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn test_cooling_fresh_commit_is_yellow_and_blocked_by_pull_green() {
     let fx = RepoFixture::new("fresh-tool");
     let before_sha = git_ok(&fx.local_clone, &["rev-parse", "HEAD"], &[]);
@@ -495,6 +742,8 @@ fn test_stdio_mcp_server_initialize_list_and_audit_repo() {
     let report_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(report_text.contains("CUSTOM_C2_HOST"));
     assert!(report_text.contains("\"risk\":\"red\""));
+    let report: Value = serde_json::from_str(report_text).unwrap();
+    assert_eq!(report["recommended_action"], "Keep checkout or pull blocked. Review the findings with the user.");
 }
 
 #[test]
@@ -1589,16 +1838,19 @@ fn test_mcp_full_e2e_protocol_validation_and_all_six_tools() {
     // frisk_clone
     let clone_body: Value = serde_json::from_str(resps[6]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(clone_body["cloned"], true);
+    assert_eq!(clone_body["recommended_action"], "Checkout completed.");
     assert!(clone_dest.join("clean.txt").exists());
 
     // frisk_check_fleet
     let fleet_body: Value = serde_json::from_str(resps[7]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(fleet_body["summary"]["green"].as_u64().unwrap() >= 1);
+    assert!(fleet_body["recommended_action"].is_string());
 
     // frisk_inspect exact match `cli`
     let inspect_body: Value = serde_json::from_str(resps[8]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(inspect_body["report"]["name"], "cli");
     assert_eq!(inspect_body["report"]["risk"], "green");
+    assert!(inspect_body["recommended_action"].is_string());
 
     // frisk_pull_green
     let pull_body: Value = serde_json::from_str(resps[9]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
