@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -20,10 +22,26 @@ pub struct GithubRepoMeta {
     pub archived: bool,
     pub disabled: bool,
     pub is_fork: bool,
+    #[serde(default)]
+    pub parent_full_name: Option<String>,
+    #[serde(default)]
+    pub size_kb: Option<u64>,
     pub created_at: String,
     pub pushed_at: Option<String>,
     pub age_days: f64,
     pub pushed_age_hours: Option<f64>,
+}
+
+impl GithubRepoMeta {
+    fn update_ages(&mut self, now: u64) {
+        let hours_ago = |stamp| {
+            DateTime::parse_from_rfc3339(stamp)
+                .ok()
+                .map(|date| ((now as i64 - date.timestamp()).max(0) as f64) / 3600.0)
+        };
+        self.age_days = hours_ago(&self.created_at).map_or(999.0, |hours| hours / 24.0);
+        self.pushed_age_hours = self.pushed_at.as_deref().and_then(hours_ago);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,12 +252,8 @@ fn clone_and_fetch_meta(
         && remote.repo.is_some();
 
     if !want_meta {
-        let res = git::clone_no_checkout_filtered(
-            clone_url,
-            quarantine_dir,
-            remote.is_local,
-            blob_limit,
-        );
+        let res =
+            git::clone_no_checkout_filtered(clone_url, quarantine_dir, remote.is_local, blob_limit);
         return (res, None, "not_applicable".into());
     }
 
@@ -247,19 +261,12 @@ fn clone_and_fetch_meta(
     let repo = remote.repo.as_deref().unwrap();
     std::thread::scope(|s| {
         let meta_h = s.spawn(|| fetch_github_meta(owner, repo));
-        let clone_res = git::clone_no_checkout_filtered(
-            clone_url,
-            quarantine_dir,
-            remote.is_local,
-            blob_limit,
-        );
-        let meta = meta_h.join().ok().flatten();
-        let status = if meta.is_some() {
-            "available"
-        } else {
-            "unavailable"
-        };
-        (clone_res, meta, status.into())
+        let clone_res =
+            git::clone_no_checkout_filtered(clone_url, quarantine_dir, remote.is_local, blob_limit);
+        let lookup = meta_h
+            .join()
+            .unwrap_or_else(|_| GithubLookup::failed(GithubStatus::Unavailable));
+        (clone_res, lookup.meta, lookup.status.as_str().into())
     })
 }
 
@@ -292,6 +299,18 @@ fn audit_quarantined_repo(
                 snippet: None,
             });
         }
+        if meta.archived {
+            findings.push(Finding {
+                layer: "reputation".into(),
+                code: "ARCHIVED_GITHUB_REPO".into(),
+                severity: Severity::Info,
+                title: "GitHub repository is archived".into(),
+                detail: "GitHub has marked the repository read-only".into(),
+                file: None,
+                line: None,
+                snippet: None,
+            });
+        }
         if meta.age_days < 7.0 {
             findings.push(Finding {
                 layer: "reputation".into(),
@@ -301,7 +320,14 @@ fn audit_quarantined_repo(
                     "Repository {} is only {:.1} days old (★{})",
                     meta.full_name, meta.age_days, meta.stars
                 ),
-                detail: "Newly created GitHub repos are frequently used for supply-chain lures and fake recruiter repos".into(),
+                detail: if meta.is_fork {
+                    meta.parent_full_name.as_deref().map_or_else(
+                        || "This repository is a recently created fork".into(),
+                        |parent| format!("This repository is a recently created fork of {parent}"),
+                    )
+                } else {
+                    "Newly created GitHub repos are frequently used for supply-chain lures and fake recruiter repos".into()
+                },
                 file: None,
                 line: None,
                 snippet: None,
@@ -318,7 +344,9 @@ fn audit_quarantined_repo(
                             "Server-observed push {:.1}h ago (< {}h cooldown window)",
                             push_h, opts.cooldown_hours
                         ),
-                        detail: "Uses GitHub server `pushed_at` (cannot be forged via GIT_AUTHOR_DATE)".into(),
+                        detail:
+                            "Uses GitHub server `pushed_at` (cannot be forged via GIT_AUTHOR_DATE)"
+                                .into(),
                         file: None,
                         line: None,
                         snippet: None,
@@ -367,6 +395,7 @@ fn audit_quarantined_repo(
     let mut symlinks: Vec<&TreeEntry> = Vec::new();
     let mut selected_assets: Vec<&TreeEntry> = Vec::new();
     let mut lockfile_entries: Vec<&TreeEntry> = Vec::new();
+    let mut archive_entries = Vec::new();
     let mut workflow_entries: Vec<&TreeEntry> = Vec::new();
 
     for e in &tree {
@@ -437,7 +466,9 @@ fn audit_quarantined_repo(
                     "Compiled binary committed directly in repo: {}",
                     scanner::sanitize_for_agent(&e.path, 100)
                 ),
-                detail: "Opaque executables inside source repositories are a primary dropper vector".into(),
+                detail:
+                    "Opaque executables inside source repositories are a primary dropper vector"
+                        .into(),
                 file: Some(e.path.clone()),
                 line: None,
                 snippet: None,
@@ -464,6 +495,10 @@ fn audit_quarantined_repo(
         }
         if e.size == 0 {
             continue;
+        }
+
+        if (22..=MAX_ARCHIVE_BYTES as u64).contains(&e.size) && is_zip_package(&path_low) {
+            archive_entries.push(e);
         }
 
         if e.size <= external::MAX_EXTERNAL_BLOB_BYTES as u64 {
@@ -546,7 +581,11 @@ fn audit_quarantined_repo(
             + symlinks.len()
             + lockfile_entries.len()
             + workflow_entries.len()
-            + if inline_assets { selected_assets.len() } else { 0 },
+            + if inline_assets {
+                selected_assets.len()
+            } else {
+                0
+            },
     );
     unique_reqs.push(("HEAD", 64 * 1024, false));
     let mut oid_to_slot: HashMap<&str, usize> = HashMap::with_capacity(selected_text.len() + 32);
@@ -622,6 +661,30 @@ fn audit_quarantined_repo(
         })
         .collect();
 
+    let mut archive_bytes = 0;
+    let archive_slots: Vec<_> = archive_entries
+        .into_iter()
+        .filter(|e| {
+            if archive_bytes + e.size > MAX_ARCHIVE_TOTAL_BYTES {
+                return false;
+            }
+            archive_bytes += e.size;
+            true
+        })
+        .take(64)
+        .map(|e| {
+            (
+                e.path.as_str(),
+                add_oid(
+                    &mut unique_reqs,
+                    &mut oid_to_slot,
+                    &e.oid,
+                    MAX_ARCHIVE_BYTES,
+                ),
+            )
+        })
+        .collect();
+
     let inline_asset_start = unique_reqs.len();
     if inline_assets {
         for e in &selected_assets {
@@ -652,11 +715,7 @@ fn audit_quarantined_repo(
                     ASSET_PREFIX_BYTES,
                     |idx, bytes| {
                         scanned_a += 1;
-                        if let Some(f) =
-                            scanner::inspect_asset_bytes(&selected_assets[idx].path, bytes)
-                        {
-                            asset_f.push(f);
-                        }
+                        inspect_clone_asset(&selected_assets[idx].path, bytes, &mut asset_f);
                     },
                 );
                 (scanned_a, asset_f)
@@ -665,27 +724,26 @@ fn audit_quarantined_repo(
             None
         };
 
-        let _ = git::cat_file_batch_mixed(quarantine_dir, &unique_reqs, |idx, oid, otype, bytes| {
-            if idx == 0 {
-                if otype == "commit" {
-                    head_commit = git::parse_cat_file_commit(oid, bytes);
+        let _ =
+            git::cat_file_batch_mixed(quarantine_dir, &unique_reqs, |idx, oid, otype, bytes| {
+                if idx == 0 {
+                    if otype == "commit" {
+                        head_commit = git::parse_cat_file_commit(oid, bytes);
+                    }
+                } else if idx < inline_asset_start {
+                    loaded_blobs[idx] = Some(bytes.to_vec());
+                } else {
+                    inline_scanned_assets += 1;
+                    let asset_idx = idx - inline_asset_start;
+                    inspect_clone_asset(
+                        &selected_assets[asset_idx].path,
+                        bytes,
+                        &mut inline_asset_findings,
+                    );
                 }
-            } else if idx < inline_asset_start {
-                loaded_blobs[idx] = Some(bytes.to_vec());
-            } else {
-                inline_scanned_assets += 1;
-                let asset_idx = idx - inline_asset_start;
-                if let Some(f) =
-                    scanner::inspect_asset_bytes(&selected_assets[asset_idx].path, bytes)
-                {
-                    inline_asset_findings.push(f);
-                }
-            }
-        });
+            });
 
-        asset_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default()
+        asset_handle.and_then(|h| h.join().ok()).unwrap_or_default()
     });
 
     let scanned_assets = bg_scanned_assets + inline_scanned_assets;
@@ -707,22 +765,14 @@ fn audit_quarantined_repo(
         .filter_map(|&(p, slot)| loaded_blobs[slot].as_deref().map(|b| (p, b)))
         .collect();
 
-    // 5. Phase B: Run parallel CPU scanning (`rayon` over text blobs), lockfile URL checks,
-    //    symlink checks, and external scanners (`zizmor` + OSV.dev) concurrently!
-    let (scanned_files, payload_findings, symlink_findings, lock_url_findings, ext_findings) =
+    // Scan dependency blobs once while the text and symlink checks run.
+    let (scanned_files, payload_findings, symlink_findings, dependency_findings) =
         std::thread::scope(|s| {
-            let ext_handle = if opts.run_external && (!wf_blobs.is_empty() || !lock_blobs.is_empty())
-            {
-                Some(s.spawn(|| external::run_external_scanners_from_blobs(&wf_blobs, &lock_blobs)))
-            } else {
-                None
-            };
-
-            let lock_url_handle = if !lock_blobs.is_empty() {
-                Some(s.spawn(|| external::scan_lockfile_untrusted_urls_blobs(&lock_blobs)))
-            } else {
-                None
-            };
+            let dependency_handle = (!wf_blobs.is_empty() || !lock_blobs.is_empty()).then(|| {
+                s.spawn(|| {
+                    external::audit_dependency_blobs(&wf_blobs, &lock_blobs, opts.run_external)
+                })
+            });
 
             // Symlink checks (microseconds in memory)
             let mut sym_findings = Vec::new();
@@ -738,56 +788,53 @@ fn audit_quarantined_repo(
             // (>= 16 files and >= 512 KiB); smaller repos scan sequentially in <1ms without pool overhead!
             let (scanned_files, payload_findings) =
                 if text_slots.len() >= 16 && budgeted_bytes >= 512 * 1024 {
-                let (cnt, findings_vec) = text_slots
-                    .par_iter()
-                    .fold(
-                        || (0usize, PayloadScanner::new(&custom_rules)),
-                        |(mut cnt, mut ps), &(path, slot)| {
-                            if let Some(bytes) = loaded_blobs[slot].as_deref() {
-                                if !bytes.iter().take(512).any(|&b| b == 0) {
-                                    cnt += 1;
-                                    let text = String::from_utf8_lossy(bytes);
-                                    ps.scan_file_text(path, &text);
+                    let (cnt, findings_vec) = text_slots
+                        .par_iter()
+                        .fold(
+                            || (0usize, PayloadScanner::new(&custom_rules)),
+                            |(mut cnt, mut ps), &(path, slot)| {
+                                if let Some(bytes) = loaded_blobs[slot].as_deref() {
+                                    if !bytes.iter().take(512).any(|&b| b == 0) {
+                                        cnt += 1;
+                                        let text = String::from_utf8_lossy(bytes);
+                                        ps.scan_file_text(path, &text);
+                                    }
                                 }
+                                (cnt, ps)
+                            },
+                        )
+                        .map(|(cnt, ps)| (cnt, ps.finish()))
+                        .reduce(
+                            || (0usize, Vec::new()),
+                            |(c1, mut f1), (c2, f2)| {
+                                f1.extend(f2);
+                                (c1 + c2, f1)
+                            },
+                        );
+                    (cnt, findings_vec)
+                } else {
+                    let mut ps = PayloadScanner::new(&custom_rules);
+                    let mut cnt = 0usize;
+                    for &(path, slot) in &text_slots {
+                        if let Some(bytes) = loaded_blobs[slot].as_deref() {
+                            if !bytes.iter().take(512).any(|&b| b == 0) {
+                                cnt += 1;
+                                let text = String::from_utf8_lossy(bytes);
+                                ps.scan_file_text(path, &text);
                             }
-                            (cnt, ps)
-                        },
-                    )
-                    .map(|(cnt, ps)| (cnt, ps.finish()))
-                    .reduce(
-                        || (0usize, Vec::new()),
-                        |(c1, mut f1), (c2, f2)| {
-                            f1.extend(f2);
-                            (c1 + c2, f1)
-                        },
-                    );
-                (cnt, findings_vec)
-            } else {
-                let mut ps = PayloadScanner::new(&custom_rules);
-                let mut cnt = 0usize;
-                for &(path, slot) in &text_slots {
-                    if let Some(bytes) = loaded_blobs[slot].as_deref() {
-                        if !bytes.iter().take(512).any(|&b| b == 0) {
-                            cnt += 1;
-                            let text = String::from_utf8_lossy(bytes);
-                            ps.scan_file_text(path, &text);
                         }
                     }
-                }
-                (cnt, ps.finish())
-            };
+                    (cnt, ps.finish())
+                };
 
-            let lock_url_findings = lock_url_handle
+            let dependency_findings = dependency_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
-            let ext_findings = ext_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-
             (
                 scanned_files,
                 payload_findings,
                 sym_findings,
-                lock_url_findings,
-                ext_findings,
+                dependency_findings,
             )
         });
 
@@ -812,8 +859,12 @@ fn audit_quarantined_repo(
     findings.extend(payload_findings);
     findings.extend(symlink_findings);
     findings.extend(asset_findings);
-    findings.extend(lock_url_findings);
-    findings.extend(ext_findings);
+    for (path, slot) in archive_slots {
+        if let Some(bytes) = loaded_blobs[slot].as_deref() {
+            findings.extend(inspect_archive(path, bytes));
+        }
+    }
+    findings.extend(dependency_findings);
 
     findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
     let risk = scanner::grade_risk(&findings);
@@ -840,6 +891,221 @@ fn audit_quarantined_repo(
     })
 }
 
+const MAX_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARCHIVE_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+fn is_zip_package(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext,
+            "zip" | "whl" | "vsix" | "nupkg" | "jar" | "xpi" | "crx" | "aar"
+        )
+    })
+}
+
+fn zip_u16(bytes: &[u8], offset: usize) -> Option<usize> {
+    Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?) as usize)
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?) as usize)
+}
+
+fn zip_container(bytes: &[u8]) -> Option<&[u8]> {
+    if !bytes.starts_with(b"Cr24") {
+        return Some(bytes);
+    }
+    let header_len = match zip_u32(bytes, 4)? {
+        2 => 16usize
+            .checked_add(zip_u32(bytes, 8)?)?
+            .checked_add(zip_u32(bytes, 12)?)?,
+        3 => 12usize.checked_add(zip_u32(bytes, 8)?)?,
+        _ => return None,
+    };
+    bytes.get(header_len..)
+}
+
+fn archive_path_escapes(name: &[u8]) -> bool {
+    if name.starts_with(b"/")
+        || name.starts_with(b"\\")
+        || (name.get(1) == Some(&b':') && name.first().is_some_and(u8::is_ascii_alphabetic))
+    {
+        return true;
+    }
+    let mut depth = 0;
+    for component in name.split(|b| matches!(b, b'/' | b'\\')) {
+        match component {
+            b"" | b"." => {}
+            b".." if depth == 0 => return true,
+            b".." => depth -= 1,
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
+fn has_disguised_executable_name(name: &[u8]) -> bool {
+    let name = name
+        .rsplit(|b| matches!(b, b'/' | b'\\'))
+        .next()
+        .unwrap_or(name);
+    let mut parts = name.rsplit(|&b| b == b'.');
+    let executable = [
+        b"exe".as_slice(),
+        b"scr",
+        b"com",
+        b"bat",
+        b"cmd",
+        b"ps1",
+        b"vbs",
+        b"lnk",
+    ];
+    let document = [
+        b"pdf".as_slice(),
+        b"doc",
+        b"docx",
+        b"jpg",
+        b"jpeg",
+        b"png",
+        b"txt",
+    ];
+    if let (Some(ext), Some(previous), Some(stem)) = (parts.next(), parts.next(), parts.next()) {
+        !stem.is_empty()
+            && executable.iter().any(|e| ext.eq_ignore_ascii_case(e))
+            && document.iter().any(|e| previous.eq_ignore_ascii_case(e))
+    } else {
+        false
+    }
+}
+
+#[derive(Default)]
+struct ZipObservations<'a> {
+    escaping: Option<&'a [u8]>,
+    filename_mismatch: Option<&'a [u8]>,
+    disguised_executable: Option<&'a [u8]>,
+}
+
+fn read_zip_directory(bytes: &[u8]) -> Option<ZipObservations<'_>> {
+    let bytes = zip_container(bytes)?;
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    // A standard single-volume ZIP has a 22-byte end record and a <= 65535-byte comment.
+    let last = bytes.len().checked_sub(22)?;
+    let first = last.saturating_sub(u16::MAX as usize);
+    let end = (first..=last).rev().find(|&offset| {
+        bytes[offset..].starts_with(b"PK\x05\x06")
+            && zip_u16(bytes, offset + 20) == Some(last - offset)
+    })?;
+    if zip_u32(bytes, end + 4)? != 0 {
+        return None;
+    }
+    let count = zip_u16(bytes, end + 10)?;
+    if count > 4096 || count != zip_u16(bytes, end + 8)? {
+        return None;
+    }
+    let start = zip_u32(bytes, end + 16)?;
+    if start.checked_add(zip_u32(bytes, end + 12)?)? != end {
+        return None;
+    }
+    let mut contents = ZipObservations::default();
+    let mut central = bytes.get(start..end)?;
+    for _ in 0..count {
+        if !central.starts_with(b"PK\x01\x02") || zip_u16(central, 34)? != 0 {
+            return None;
+        }
+        let name_end = 46 + zip_u16(central, 28)?;
+        let name = central.get(46..name_end)?;
+        let local_offset = zip_u32(central, 42)?;
+        let local = bytes.get(local_offset..start)?;
+        if !local.starts_with(b"PK\x03\x04") {
+            return None;
+        }
+        let local_name = local.get(30..30 + zip_u16(local, 26)?)?;
+        if archive_path_escapes(name) {
+            contents.escaping.get_or_insert(name);
+        } else if archive_path_escapes(local_name) {
+            contents.escaping.get_or_insert(local_name);
+        }
+        if name != local_name {
+            contents.filename_mismatch.get_or_insert(name);
+        }
+        if has_disguised_executable_name(name) {
+            contents.disguised_executable.get_or_insert(name);
+        }
+        central = central.get(name_end + zip_u16(central, 30)? + zip_u16(central, 32)?..)?;
+    }
+    central.is_empty().then_some(contents)
+}
+
+fn inspect_clone_asset(path: &str, bytes: &[u8], findings: &mut Vec<Finding>) {
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"Cr24") {
+        let archive = inspect_archive(path, bytes);
+        if !archive.is_empty() {
+            findings.extend(archive);
+            return;
+        }
+    }
+    findings.extend(scanner::inspect_asset_bytes(path, bytes));
+}
+
+fn inspect_archive(path: &str, bytes: &[u8]) -> Vec<Finding> {
+    let Some(archive) = read_zip_directory(bytes) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    let mut push = |code: &str, severity, title: &str, detail: &str, member: Option<&[u8]>| {
+        findings.push(Finding {
+            layer: "payload".into(),
+            code: code.into(),
+            severity,
+            title: title.into(),
+            detail: detail.into(),
+            file: Some(path.into()),
+            line: None,
+            snippet: member
+                .map(|name| scanner::sanitize_for_agent(&String::from_utf8_lossy(name), 140)),
+        });
+    };
+    if let Some(name) = archive.escaping {
+        push(
+            "ARCHIVE_PATH_ESCAPE",
+            Severity::Red,
+            "Archive entry escapes the extraction directory",
+            "The committed ZIP contains an absolute or parent-escaping member path",
+            Some(name),
+        );
+    }
+    if let Some(name) = archive.filename_mismatch {
+        push(
+            "ARCHIVE_FILENAME_MISMATCH",
+            Severity::Yellow,
+            "ZIP headers disagree on an entry name",
+            "ZIP readers can disagree on the name they display or extract",
+            Some(name),
+        );
+    }
+    if let Some(name) = archive.disguised_executable {
+        push(
+            "ARCHIVE_DISGUISED_EXECUTABLE",
+            Severity::Yellow,
+            "Archive entry disguises an executable as a document",
+            "This member combines a document extension with an executable extension",
+            Some(name),
+        );
+    }
+    if !is_zip_package(&path.to_ascii_lowercase()) {
+        push(
+            "DISGUISED_ZIP_ARCHIVE",
+            Severity::Red,
+            "Asset has a ZIP directory instead of its declared format",
+            "The Git blob has a valid ZIP directory under an image, font or PDF filename",
+            None,
+        );
+    }
+    findings
+}
+
 fn github_http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -849,69 +1115,268 @@ fn github_http_agent() -> &'static ureq::Agent {
     })
 }
 
-fn fetch_github_meta(owner: &str, repo: &str) -> Option<GithubRepoMeta> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GithubStatus {
+    Available,
+    NotFound,
+    Forbidden,
+    RateLimited,
+    Unauthorized,
+    HttpError,
+    Unavailable,
+    InvalidResponse,
+}
+
+impl GithubStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::NotFound => "not_found",
+            Self::Forbidden => "forbidden",
+            Self::RateLimited => "rate_limited",
+            Self::Unauthorized => "unauthorized",
+            Self::HttpError => "http_error",
+            Self::Unavailable => "unavailable",
+            Self::InvalidResponse => "invalid_response",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GithubLookup {
+    meta: Option<GithubRepoMeta>,
+    status: GithubStatus,
+}
+
+impl GithubLookup {
+    fn failed(status: GithubStatus) -> Self {
+        Self { meta: None, status }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GithubCacheEntry {
+    key: String,
+    expires_at: u64,
+    lookup: GithubLookup,
+}
+
+fn github_cached_repo_path(dir: &Path, key: &str) -> PathBuf {
+    // Direct-mapped slots bound disk usage. The stored key prevents false hits on collisions.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    dir.join(format!("repo-{:03}.json", hasher.finish() % 128))
+}
+
+fn read_meta_cache<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let file = std::fs::File::open(path).ok()?;
+    serde_json::from_reader(file.take(32 * 1024)).ok()
+}
+
+fn write_meta_cache<T: Serialize>(path: &Path, value: &T) {
+    let Some(dir) = path.parent() else { return };
+    let _ = (|| -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(temp.as_file_mut(), value)?;
+        temp.persist(path)?;
+        Ok(())
+    })();
+}
+
+fn unix_time() -> u64 {
+    Utc::now().timestamp().max(0) as u64
+}
+
+fn github_rate_delay(
+    status: u16,
+    retry_after: Option<&str>,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    message: &str,
+    now: u64,
+) -> Option<u64> {
+    let exhausted = remaining == Some("0");
+    let retry = retry_after.and_then(|s| s.parse::<u64>().ok());
+    let rate_limited = status == 429
+        || (status == 403
+            && (exhausted
+                || retry.is_some()
+                || message.to_ascii_lowercase().contains("rate limit")));
+    if !rate_limited && !(status == 200 && exhausted) {
+        return None;
+    }
+    let reset_delay = if exhausted {
+        reset
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|unix| unix.saturating_sub(now))
+    } else {
+        None
+    };
+    Some(
+        retry
+            .into_iter()
+            .chain(reset_delay)
+            .max()
+            .unwrap_or(60)
+            .clamp(1, 86_400),
+    )
+}
+
+fn github_json(resp: ureq::Response) -> Option<serde_json::Value> {
+    serde_json::from_reader(resp.into_reader().take(512 * 1024)).ok()
+}
+
+fn parse_github_meta(val: &serde_json::Value, now: u64) -> Option<GithubRepoMeta> {
+    let mut meta = GithubRepoMeta {
+        full_name: val.get("full_name")?.as_str()?.to_string(),
+        stars: val["stargazers_count"].as_u64().unwrap_or(0),
+        forks: val["forks_count"].as_u64().unwrap_or(0),
+        open_issues: val["open_issues_count"].as_u64().unwrap_or(0),
+        archived: val["archived"].as_bool().unwrap_or(false),
+        disabled: val["disabled"].as_bool().unwrap_or(false),
+        is_fork: val["fork"].as_bool().unwrap_or(false),
+        parent_full_name: val["parent"]["full_name"].as_str().map(str::to_owned),
+        size_kb: val["size"].as_u64(),
+        created_at: val.get("created_at")?.as_str()?.to_string(),
+        pushed_at: val["pushed_at"].as_str().map(str::to_owned),
+        age_days: 0.0,
+        pushed_age_hours: None,
+    };
+    DateTime::parse_from_rfc3339(&meta.created_at).ok()?;
+    meta.update_ages(now);
+    Some(meta)
+}
+
+fn github_cache_ttl(status: GithubStatus) -> Option<u64> {
+    match status {
+        GithubStatus::Available => Some(300),
+        GithubStatus::NotFound => Some(60),
+        _ => None,
+    }
+}
+
+fn fetch_github_meta(owner: &str, repo: &str) -> GithubLookup {
+    if owner.is_empty()
+        || repo.is_empty()
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || matches!(repo, "." | "..")
+    {
+        return GithubLookup::failed(GithubStatus::InvalidResponse);
+    }
+    let token = ["GITHUB_TOKEN", "GH_TOKEN"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|token| !token.trim().is_empty());
+    let cache_dir = if token.is_none() {
+        config::config_dir()
+            .ok()
+            .map(|dir| dir.join("github-meta-v1"))
+    } else {
+        None
+    };
+    let key = format!(
+        "{}/{}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    );
+    let cache_path = cache_dir
+        .as_deref()
+        .map(|dir| github_cached_repo_path(dir, &key));
+    let now = unix_time();
+    if let Some(mut cached) = cache_path
+        .as_deref()
+        .and_then(read_meta_cache::<GithubCacheEntry>)
+    {
+        if let Some(ttl) = github_cache_ttl(cached.lookup.status) {
+            if cached.key == key && (1..=ttl).contains(&cached.expires_at.saturating_sub(now)) {
+                if let Some(meta) = cached.lookup.meta.as_mut() {
+                    meta.update_ages(now);
+                }
+                return cached.lookup;
+            }
+        }
+    }
+
+    let backoff_path = cache_dir.as_ref().map(|dir| dir.join("retry-after.json"));
+    if let Some(until) = backoff_path.as_deref().and_then(read_meta_cache::<u64>) {
+        if (1..=86_400).contains(&until.saturating_sub(now)) {
+            return GithubLookup::failed(GithubStatus::RateLimited);
+        }
+    }
+
     let url = format!("https://api.github.com/repos/{owner}/{repo}");
     let mut req = github_http_agent()
         .get(&url)
         .set("User-Agent", "frisk-supply-chain-scanner")
         .set("Accept", "application/vnd.github+json");
-
-    if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
-        if !tok.trim().is_empty() {
-            req = req.set("Authorization", &format!("Bearer {}", tok.trim()));
-        }
+    if let Some(token) = token {
+        req = req.set("Authorization", &format!("Bearer {}", token.trim()));
     }
 
-    let resp = req.call().ok()?;
-    let val: serde_json::Value = resp.into_json().ok()?;
-    let created_at = val.get("created_at")?.as_str()?.to_string();
-    let now_ts = Utc::now().timestamp();
-    let age_days = DateTime::parse_from_rfc3339(&created_at)
-        .map(|dt| {
-            let secs = (now_ts - dt.timestamp()).max(0);
-            ((secs as f64 / 86400.0) * 10.0).round() / 10.0
-        })
-        .unwrap_or(999.0);
-    let pushed_at = val
-        .get("pushed_at")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let pushed_age_hours = pushed_at.as_deref().and_then(|ts| {
-        DateTime::parse_from_rfc3339(ts).ok().map(|dt| {
-            let secs = (now_ts - dt.timestamp()).max(0);
-            ((secs as f64 / 3600.0) * 10.0).round() / 10.0
-        })
-    });
-
-    Some(GithubRepoMeta {
-        full_name: val
-            .get("full_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        stars: val
-            .get("stargazers_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        forks: val.get("forks_count").and_then(|v| v.as_u64()).unwrap_or(0),
-        open_issues: val
-            .get("open_issues_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        archived: val
-            .get("archived")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        disabled: val
-            .get("disabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        is_fork: val.get("fork").and_then(|v| v.as_bool()).unwrap_or(false),
-        created_at,
-        pushed_at,
-        age_days,
-        pushed_age_hours,
-    })
+    let response = match req.call() {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+        Err(_) => return GithubLookup::failed(GithubStatus::Unavailable),
+    };
+    let now = unix_time();
+    let status = response.status();
+    let mut delay = github_rate_delay(
+        status,
+        response.header("retry-after"),
+        response.header("x-ratelimit-remaining"),
+        response.header("x-ratelimit-reset"),
+        "",
+        now,
+    );
+    let lookup = match status {
+        200 => match github_json(response).and_then(|val| parse_github_meta(&val, now)) {
+            Some(meta) => GithubLookup {
+                meta: Some(meta),
+                status: GithubStatus::Available,
+            },
+            None => GithubLookup::failed(GithubStatus::InvalidResponse),
+        },
+        401 => GithubLookup::failed(GithubStatus::Unauthorized),
+        403 | 429 => {
+            if delay.is_none() {
+                let body = github_json(response).unwrap_or_default();
+                delay = github_rate_delay(
+                    status,
+                    None,
+                    None,
+                    None,
+                    body["message"].as_str().unwrap_or(""),
+                    now,
+                );
+            }
+            GithubLookup::failed(if delay.is_some() {
+                GithubStatus::RateLimited
+            } else {
+                GithubStatus::Forbidden
+            })
+        }
+        404 => GithubLookup::failed(GithubStatus::NotFound),
+        _ => GithubLookup::failed(GithubStatus::HttpError),
+    };
+    if let (Some(path), Some(delay)) = (backoff_path, delay) {
+        write_meta_cache(&path, &now.saturating_add(delay));
+    }
+    if let (Some(path), Some(ttl)) = (cache_path, github_cache_ttl(lookup.status)) {
+        let cached = GithubCacheEntry {
+            key,
+            expires_at: now.saturating_add(ttl),
+            lookup,
+        };
+        write_meta_cache(&path, &cached);
+        return cached.lookup;
+    }
+    lookup
 }
 
 fn priority_for_normalized(
@@ -963,11 +1428,102 @@ fn is_scannable_text_normalized(
         return true;
     }
     [
-        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".ps1", ".bat",
-        ".cmd", ".vbs", ".rb", ".php", ".go", ".rs", ".cs", ".csproj", ".targets", ".props",
-        ".gradle", ".kts", ".nix", ".lua", ".pl", ".svg", ".json", ".toml", ".yml", ".yaml", ".md",
-        ".txt", ".env", ".ini", ".cfg",
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".ps1",
+        ".bat", ".cmd", ".vbs", ".rb", ".php", ".go", ".rs", ".cs", ".csproj", ".targets",
+        ".props", ".gradle", ".kts", ".nix", ".lua", ".pl", ".svg", ".json", ".toml", ".yml",
+        ".yaml", ".md", ".txt", ".env", ".ini", ".cfg",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn zip_metadata_checks_ignore_normal_names_and_reject_malformed_headers() {
+        for name in [
+            b"lib/plugin.dll".as_slice(),
+            b"docs/../readme.txt",
+            b"scripts/build.sh",
+        ] {
+            assert!(!archive_path_escapes(name));
+            assert!(!has_disguised_executable_name(name));
+        }
+        for name in [
+            b"../outside.txt".as_slice(),
+            b"a\\..\\..\\outside",
+            b"C:\\outside",
+            b"/path",
+        ] {
+            assert!(archive_path_escapes(name));
+        }
+        assert!(has_disguised_executable_name(b"nested/guide.PDF.EXE"));
+        assert!(read_zip_directory(b"PK\x03\x04invalid").is_none());
+        assert!(read_zip_directory(b"Cr24\x03\0\0\0\xff\xff\xff\xff").is_none());
+    }
+
+    #[test]
+    fn github_metadata_and_rate_limit_headers_are_interpreted_offline() {
+        let now = 1_767_312_000;
+        let fixture = json!({
+            "full_name":"example/fork","created_at":"2026-01-01T00:00:00Z",
+            "pushed_at":"2026-01-02T00:00:00Z","fork":true,"archived":true,
+            "size":42,"parent":{"full_name":"upstream/repo"}
+        });
+        let mut meta = parse_github_meta(&fixture, now).unwrap();
+        assert_eq!(meta.size_kb, Some(42));
+        assert_eq!(meta.parent_full_name.as_deref(), Some("upstream/repo"));
+        assert!(meta.is_fork && meta.archived);
+        let age = meta.age_days;
+        meta.update_ages(now + 86_400);
+        assert_eq!(meta.age_days, age + 1.0);
+
+        assert_eq!(
+            github_rate_delay(403, None, Some("0"), Some("1767312090"), "", now),
+            Some(90)
+        );
+        assert_eq!(
+            github_rate_delay(403, None, Some("1"), None, "secondary rate limit", now),
+            Some(60)
+        );
+        assert_eq!(
+            github_rate_delay(429, Some("120"), None, None, "", now),
+            Some(120)
+        );
+        assert_eq!(
+            github_rate_delay(403, None, Some("1"), None, "Forbidden", now),
+            None
+        );
+        assert_eq!(
+            github_rate_delay(404, None, Some("1"), None, "Not Found", now),
+            None
+        );
+        assert_eq!(GithubStatus::NotFound.as_str(), "not_found");
+        assert_eq!(GithubStatus::RateLimited.as_str(), "rate_limited");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "example/fork";
+        let path = github_cached_repo_path(tmp.path(), key);
+        let entry = GithubCacheEntry {
+            key: key.into(),
+            expires_at: now + 300,
+            lookup: GithubLookup {
+                meta: Some(meta),
+                status: GithubStatus::Available,
+            },
+        };
+        write_meta_cache(&path, &entry);
+        let cached: GithubCacheEntry = read_meta_cache(&path).unwrap();
+        assert_eq!(cached.key, key);
+        assert_eq!(cached.expires_at, now + 300);
+        assert_eq!(
+            cached.lookup.meta.unwrap().parent_full_name.as_deref(),
+            Some("upstream/repo")
+        );
+        assert_eq!(github_cache_ttl(GithubStatus::NotFound), Some(60));
+        assert_eq!(github_cache_ttl(GithubStatus::Forbidden), None);
+    }
 }

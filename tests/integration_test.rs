@@ -1536,3 +1536,132 @@ fn test_mcp_full_e2e_protocol_validation_and_all_six_tools() {
     assert_eq!(undo_body["restored_sha"], before_sha);
     assert_eq!(git_ok(&fx.local_clone, &["rev-parse", "HEAD"], &[]), before_sha);
 }
+
+fn stored_empty_zip(names: &[&str]) -> Vec<u8> {
+    let mut zip = Vec::new();
+    let mut directory = Vec::new();
+    for name in names {
+        let local_offset = zip.len() as u32;
+        let name_len = name.len() as u16;
+        let mut local = [0; 30];
+        local[..4].copy_from_slice(b"PK\x03\x04");
+        local[4..6].copy_from_slice(&20u16.to_le_bytes());
+        local[26..28].copy_from_slice(&name_len.to_le_bytes());
+        zip.extend_from_slice(&local);
+        zip.extend_from_slice(name.as_bytes());
+
+        let mut central = [0; 46];
+        central[..4].copy_from_slice(b"PK\x01\x02");
+        central[4..6].copy_from_slice(&20u16.to_le_bytes());
+        central[6..8].copy_from_slice(&20u16.to_le_bytes());
+        central[28..30].copy_from_slice(&name_len.to_le_bytes());
+        central[42..46].copy_from_slice(&local_offset.to_le_bytes());
+        directory.extend_from_slice(&central);
+        directory.extend_from_slice(name.as_bytes());
+    }
+    let mut end = [0; 22];
+    let entries = (names.len() as u16).to_le_bytes();
+    end[..4].copy_from_slice(b"PK\x05\x06");
+    end[8..10].copy_from_slice(&entries);
+    end[10..12].copy_from_slice(&entries);
+    end[12..16].copy_from_slice(&(directory.len() as u32).to_le_bytes());
+    end[16..20].copy_from_slice(&(zip.len() as u32).to_le_bytes());
+    zip.extend(directory);
+    zip.extend(end);
+    zip
+}
+
+#[test]
+fn quarantine_audits_dependency_sources_and_committed_zip_metadata_offline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git_ok(&repo, &["init", "--initial-branch=main"], &[]);
+    let normal_zip = stored_empty_zip(&["package/module.dll", "bin/tool.sh"]);
+    fs::write(repo.join("library.whl"), &normal_zip).unwrap();
+    fs::write(
+        repo.join("package-lock.json"),
+        br#"{
+        "lockfileVersion":3,
+        "packages":{
+            "":{"dependencies":{"alias":"npm:@scope/demo@^1"}},
+            "node_modules/alias":{"name":"@scope/demo","version":"1.0.0",
+                "resolved":"https://registry.npmjs.org/@scope/demo/-/demo-1.0.0.tgz"}
+        }
+    }"#,
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("apps/demo")).unwrap();
+    fs::write(
+        repo.join("apps/demo/package.json"),
+        br#"{"dependencies":{"lib":"file:../../lib"}}"#,
+    )
+    .unwrap();
+    let old = [
+        ("GIT_AUTHOR_DATE", "2025-01-01T12:00:00Z"),
+        ("GIT_COMMITTER_DATE", "2025-01-01T12:00:00Z"),
+    ];
+    let commit = |message| {
+        git_ok(&repo, &["add", "."], &[]);
+        git_ok(&repo, &["commit", "-m", message], &old);
+    };
+    let audit = || {
+        let output = Command::new(bin())
+            .env("FRISK_DATA_DIR", tmp.path().join("data"))
+            .args(["clone", "--audit-only", "--json", repo.to_str().unwrap()])
+            .output()
+            .expect("run frisk clone --audit-only");
+        serde_json::from_slice::<Value>(&output.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)))
+    };
+    commit("normal dependency sources");
+    let clean = audit();
+    assert_eq!(
+        clean["risk"].as_str().unwrap().to_lowercase(),
+        "green",
+        "{clean:#}"
+    );
+
+    fs::write(
+        repo.join("package-lock.json"),
+        br#"{
+        "lockfileVersion":3,
+        "packages":{"node_modules/lodash":{"version":"4.17.21",
+            "resolved":"https://registry.npmjs.org/different/-/different-4.17.21.tgz"}}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("apps/demo/package.json"),
+        br#"{"dependencies":{"lib":"file:../../../outside"}}"#,
+    )
+    .unwrap();
+    fs::write(repo.join("photo.png"), &normal_zip).unwrap();
+    fs::write(
+        repo.join("extension.vsix"),
+        stored_empty_zip(&["docs/readme.pdf.cmd"]),
+    )
+    .unwrap();
+    commit("exercise quarantine findings");
+    let audited = audit();
+    assert_eq!(
+        audited["risk"].as_str().unwrap().to_lowercase(),
+        "red",
+        "{audited:#}"
+    );
+    assert_eq!(audited["github_meta_status"], "not_applicable");
+    let findings = audited["findings"].as_array().unwrap();
+    for (code, file) in [
+        ("LOCKFILE_PACKAGE_SUBSTITUTION", "package-lock.json"),
+        ("DEPENDENCY_PATH_ESCAPE", "apps/demo/package.json"),
+        ("DISGUISED_ZIP_ARCHIVE", "photo.png"),
+        ("ARCHIVE_DISGUISED_EXECUTABLE", "extension.vsix"),
+    ] {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["code"] == code && f["file"] == file),
+            "{code}: {audited:#}"
+        );
+    }
+}
