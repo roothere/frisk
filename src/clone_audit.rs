@@ -71,35 +71,115 @@ fn resolve_existing_local_git_repo(raw_url: &str) -> Option<PathBuf> {
     if trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
     }
-    let path_str = if let Some(rest) = trimmed
-        .strip_prefix("file:///")
-        .or_else(|| trimmed.strip_prefix("FILE:///"))
-    {
-        // Windows `file:///C:/...` vs POSIX `file:///tmp/...`
-        #[cfg(windows)]
-        {
-            if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
-                rest
-            } else {
+    let path = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("file") || rest.contains(['?', '#']) {
+            return None;
+        }
+        let (authority, path) = rest.split_at(rest.find('/')?);
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        let decoded = decode_file_path(path)?;
+        if cfg!(windows) {
+            let drive = decoded.strip_prefix('/')?;
+            if !drive.as_bytes().first()?.is_ascii_alphabetic()
+                || drive.as_bytes().get(1..3) != Some(b":/")
+            {
                 return None;
             }
+            PathBuf::from(drive)
+        } else {
+            PathBuf::from(decoded)
         }
-        #[cfg(not(windows))]
-        {
-            let _ = rest;
-            &trimmed[7..] // keep leading `/`
-        }
-    } else if trimmed.contains("://") {
-        return None;
     } else {
-        trimmed
+        PathBuf::from(trimmed)
     };
-    let p = PathBuf::from(path_str);
-    if !p.is_dir() {
+    let dot_git = path.join(".git");
+    let bare =
+        path.join("HEAD").is_file() && path.join("objects").is_dir() && path.join("refs").is_dir();
+    if !(dot_git.is_dir() || dot_git.is_file() || bare) {
         return None;
     }
-    let is_git = p.join(".git").exists() || (p.join("HEAD").is_file() && p.join("objects").is_dir());
-    if is_git { Some(p) } else { None }
+    let prefix = git::run_git_stdout(&path, &["rev-parse", "--show-prefix"], true).ok()?;
+    if prefix.trim().is_empty() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn decode_file_path(path: &str) -> Option<String> {
+    let mut bytes = path.bytes();
+    let mut out = Vec::with_capacity(path.len());
+    while let Some(b) = bytes.next() {
+        let decoded = if b == b'%' {
+            let high = (bytes.next()? as char).to_digit(16)?;
+            let low = (bytes.next()? as char).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            b
+        };
+        if decoded == 0 {
+            return None;
+        }
+        out.push(decoded);
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn local_file_urls_decode_spaces_and_verify_git_roots() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo space");
+    let child = repo.join("nested");
+    fs::create_dir_all(&child).unwrap();
+    git::run_git_stdout(&repo, &["init"], true).unwrap();
+
+    let path = repo
+        .to_str()
+        .unwrap()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    let url_path = if cfg!(windows) {
+        format!("/{path}")
+    } else {
+        path
+    };
+    for scheme in ["file://", "FIlE://localhost"] {
+        let url = format!("{scheme}{url_path}");
+        let actual = resolve_existing_local_git_repo(&url).unwrap();
+        assert_eq!(actual.canonicalize().unwrap(), repo.canonicalize().unwrap());
+    }
+    let relative = child.join("..");
+    assert!(resolve_existing_local_git_repo(relative.to_str().unwrap()).is_some());
+    fs::write(child.join("HEAD"), "plain text, outside a Git root\n").unwrap();
+    fs::create_dir(child.join("objects")).unwrap();
+    fs::create_dir(child.join("refs")).unwrap();
+    assert!(resolve_existing_local_git_repo(child.to_str().unwrap()).is_none());
+    let bare = tmp.path().join("bare space");
+    fs::create_dir(&bare).unwrap();
+    git::run_git_stdout(&bare, &["init", "--bare"], true).unwrap();
+    assert_eq!(
+        resolve_existing_local_git_repo(bare.to_str().unwrap()),
+        Some(bare)
+    );
+    assert_eq!(decode_file_path("/bad%00path"), None);
+    assert_eq!(decode_file_path("/bad%2"), None);
+}
+
+fn parse_clone_remote(url: &str) -> git::RemoteInfo {
+    let path = url.trim();
+    let remote = git::parse_remote_url(path);
+    if !remote.is_local
+        && !path.contains("://")
+        && !path.starts_with('-')
+        && Path::new(path).is_dir()
+    {
+        return git::parse_remote_url(&format!("./{path}"));
+    }
+    remote
 }
 
 /// Performs a zero-checkout quarantine audit of `url`:
@@ -110,7 +190,7 @@ fn resolve_existing_local_git_repo(raw_url: &str) -> Option<PathBuf> {
 ///   blobs via ONE unified `git cat-file --batch` pipe and scans in parallel via `rayon`.
 pub fn audit_url(url: &str, opts: &CloneAuditOptions) -> Result<CloneAuditReport> {
     let start = Instant::now();
-    let remote = git::parse_remote_url(url);
+    let remote = parse_clone_remote(url);
     let clone_url = remote.raw_url.clone();
 
     if remote.is_local {
@@ -172,21 +252,18 @@ pub fn safe_clone(
     }
 
     let start = Instant::now();
-    let remote = git::parse_remote_url(url);
+    let remote = parse_clone_remote(url);
     let clone_url = remote.raw_url.clone();
 
     // Prefer same-filesystem temp dir so `fs::rename` promotes in <1ms even across drives (`E:\`).
-    let tmp = dest
+    let parent = dest
         .parent()
-        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-        .and_then(|parent| {
-            tempfile::Builder::new()
-                .prefix(".frisk-quarantine-")
-                .tempdir_in(parent)
-                .ok()
-        })
-        .map(Ok)
-        .unwrap_or_else(tempfile::tempdir)?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = tempfile::Builder::new()
+        .prefix(".frisk-quarantine-")
+        .tempdir_in(parent)
+        .or_else(|_| tempfile::tempdir())?;
     let quarantine_dir = tmp.path().join("q");
 
     // Full shallow clone (no blob filter) so promoting quarantine -> dest needs ZERO network!
@@ -272,7 +349,8 @@ fn audit_quarantined_repo(
     github_meta_status: String,
     start: Instant,
 ) -> Result<CloneAuditReport> {
-    let tree = git::ls_tree_head(quarantine_dir)?;
+    let head_oid = git::rev_parse(quarantine_dir, "HEAD")?;
+    let tree = git::ls_tree(quarantine_dir, &head_oid)?;
 
     let custom_rules = config::load_custom_rules_cached();
     let mut findings = Vec::new();
@@ -355,6 +433,7 @@ fn audit_quarantined_repo(
     //    - Lockfiles & GitHub workflows (reusing the SAME single cat-file batch!)
     const MAX_SCANNED_TEXT_FILES: usize = 250;
     const MAX_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_TOTAL_PRIORITY_TEXT_BYTES: usize = 16 * 1024 * 1024;
     const MAX_HIGH_RISK_FILE_BYTES: u64 = 2 * 1024 * 1024;
     const MAX_REGULAR_FILE_BYTES: u64 = 256 * 1024;
     const MAX_EXTENSIONLESS_BYTES: u64 = 64 * 1024;
@@ -368,6 +447,7 @@ fn audit_quarantined_repo(
     let mut selected_assets: Vec<&TreeEntry> = Vec::new();
     let mut lockfile_entries: Vec<&TreeEntry> = Vec::new();
     let mut workflow_entries: Vec<&TreeEntry> = Vec::new();
+    let mut missing_blobs = 0usize;
 
     for e in &tree {
         if e.mode == "160000" {
@@ -458,6 +538,10 @@ fn audit_quarantined_repo(
             });
         }
 
+        if e.size == git::UNKNOWN_BLOB_SIZE {
+            missing_blobs += 1;
+            continue;
+        }
         if e.mode == "120000" {
             symlinks.push(e);
             continue;
@@ -521,18 +605,35 @@ fn audit_quarantined_repo(
     prioritized.sort_by_key(|(e, prio)| (*prio, e.size));
 
     let total_scannable_files = prioritized.len();
-    let mut hit_cap = total_scannable_files > MAX_SCANNED_TEXT_FILES;
+    let mut hit_cap = total_scannable_files > MAX_SCANNED_TEXT_FILES || missing_blobs != 0;
+    if missing_blobs != 0 {
+        findings.push(Finding {
+            layer: "surface".into(),
+            code: "MISSING_BLOB_CONTENT".into(),
+            severity: Severity::Yellow,
+            title: format!("{missing_blobs} Git blob(s) were unavailable for inspection"),
+            detail: "The audit could not read their size or content".into(),
+            file: None,
+            line: None,
+            snippet: None,
+        });
+    }
 
     let mut selected_text: Vec<&TreeEntry> =
         Vec::with_capacity(MAX_SCANNED_TEXT_FILES.min(total_scannable_files));
     let mut budgeted_bytes = 0usize;
     for (entry, prio) in prioritized.into_iter().take(MAX_SCANNED_TEXT_FILES) {
-        // Always include prio 0/1 files even if earlier files approached the 4 MiB cap
-        if budgeted_bytes >= MAX_TOTAL_TEXT_BYTES && prio > 1 {
+        let next = budgeted_bytes.saturating_add(entry.size as usize);
+        let cap = if prio <= 1 {
+            MAX_TOTAL_PRIORITY_TEXT_BYTES
+        } else {
+            MAX_TOTAL_TEXT_BYTES
+        };
+        if next > cap {
             hit_cap = true;
-            break;
+            continue;
         }
-        budgeted_bytes = budgeted_bytes.saturating_add(entry.size as usize);
+        budgeted_bytes = next;
         selected_text.push(entry);
     }
 
@@ -548,7 +649,7 @@ fn audit_quarantined_repo(
             + workflow_entries.len()
             + if inline_assets { selected_assets.len() } else { 0 },
     );
-    unique_reqs.push(("HEAD", 64 * 1024, false));
+    unique_reqs.push((&head_oid, 64 * 1024, false));
     let mut oid_to_slot: HashMap<&str, usize> = HashMap::with_capacity(selected_text.len() + 32);
 
     fn add_oid<'a>(
@@ -641,12 +742,12 @@ fn audit_quarantined_repo(
     let mut inline_scanned_assets = 0usize;
     let mut inline_asset_findings: Vec<Finding> = Vec::new();
 
-    let (bg_scanned_assets, bg_asset_findings) = std::thread::scope(|s| {
+    let (bg_scanned_assets, bg_asset_findings) = std::thread::scope(|s| -> Result<_> {
         let asset_handle = if !asset_oids.is_empty() {
             Some(s.spawn(|| {
                 let mut scanned_a = 0usize;
                 let mut asset_f = Vec::new();
-                let _ = git::cat_file_batch_prefix_each(
+                git::cat_file_batch_prefix_each(
                     quarantine_dir,
                     &asset_oids,
                     ASSET_PREFIX_BYTES,
@@ -658,14 +759,14 @@ fn audit_quarantined_repo(
                             asset_f.push(f);
                         }
                     },
-                );
-                (scanned_a, asset_f)
+                )?;
+                Ok::<_, anyhow::Error>((scanned_a, asset_f))
             }))
         } else {
             None
         };
 
-        let _ = git::cat_file_batch_mixed(quarantine_dir, &unique_reqs, |idx, oid, otype, bytes| {
+        git::cat_file_batch_mixed(quarantine_dir, &unique_reqs, |idx, oid, otype, bytes| {
             if idx == 0 {
                 if otype == "commit" {
                     head_commit = git::parse_cat_file_commit(oid, bytes);
@@ -681,21 +782,26 @@ fn audit_quarantined_repo(
                     inline_asset_findings.push(f);
                 }
             }
-        });
+        })?;
 
-        asset_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default()
-    });
+        match asset_handle {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("asset worker stopped"))?,
+            None => Ok((0, Vec::new())),
+        }
+    })?;
+    if loaded_blobs.iter().skip(1).any(Option::is_none) {
+        return Err(anyhow!(
+            "one or more selected Git objects could not be read"
+        ));
+    }
 
     let scanned_assets = bg_scanned_assets + inline_scanned_assets;
     let mut asset_findings = bg_asset_findings;
     asset_findings.extend(inline_asset_findings);
 
-    let head_sha = head_commit
-        .as_ref()
-        .map(|c| c.sha.clone())
-        .or_else(|| git::rev_parse(quarantine_dir, "HEAD").ok());
+    let head_sha = Some(head_oid);
 
     // Build zero-copy slices for lockfiles & workflows
     let lock_blobs: Vec<(&str, &[u8])> = lock_slots
@@ -801,7 +907,7 @@ fn audit_quarantined_repo(
                 title: format!(
                     "Partial scan: {scanned_files}/{total_scannable_files} scannable text files inspected ({skipped} skipped)"
                 ),
-                detail: "High-priority hooks/configs/AI files were prioritized first, but remaining files exceeded the 250-file / 4 MiB cap — verify large repositories carefully".into(),
+                detail: "High-priority hooks/configs/AI files were prioritized first, but remaining files exceeded the file count or byte budget — verify large repositories carefully".into(),
                 file: None,
                 line: None,
                 snippet: None,

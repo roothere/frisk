@@ -830,7 +830,9 @@ impl<'a> PayloadScanner<'a> {
             .as_ref()
             .is_some_and(|c| (!c.is_md_doc || c.is_ai_file) && !c.is_minified);
         if can_continue && content.len() <= 2048 {
-            if !self.continuation_buf.is_empty() && line_no != self.continuation_last_line + 1 {
+            if !self.continuation_buf.is_empty()
+                && line_no.checked_sub(1) != Some(self.continuation_last_line)
+            {
                 self.flush_continuation(file);
             }
             if !self.continuation_buf.is_empty() {
@@ -876,7 +878,7 @@ impl<'a> PayloadScanner<'a> {
             .is_some_and(|c| c.is_code_file || c.is_setup_py || c.is_build_rs || c.is_bundler_cfg);
         if is_code_or_build && !cur_trim.is_empty() && cur_trim.len() <= 220 {
             if !self.prev_short_line.is_empty()
-                && line_no == self.prev_line_no + 1
+                && line_no.checked_sub(1) == Some(self.prev_line_no)
                 && self.prev_short_line.len() + cur_trim.len() <= 320
             {
                 let mut pair = std::mem::take(&mut self.pair_buf);
@@ -2100,7 +2102,7 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
         ahead: 0,
         behind: 0,
         newest_commit_age_hours: None,
-        risk: RiskLevel::UpToDate,
+        risk: RiskLevel::Error,
         commits: Vec::new(),
         changed_files: Vec::new(),
         findings: Vec::new(),
@@ -2119,197 +2121,68 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
         }
     }
 
-    // ZERO-SUBPROCESS pure-Rust fast-path: reads `.git/HEAD`, `.git/config`, and loose/`packed-refs`
-    // in <0.1ms (supports both tracking branches AND detached HEAD pinned commits!).
-    // - If `HEAD == upstream`: returns `UpToDate` in 0ms with ZERO `git.exe` spawns!
-    // - If `HEAD != upstream`: runs `status_v2_branch` SPECULATIVELY IN PARALLEL with `diff`/`log`/
-    //   `cat-file`, removing the entire 45-65ms `git status` barrier from the critical path!
     let fast_refs = git::resolve_fast_repo_refs(&repo.path);
-    if let Some(ref fr) = fast_refs {
-        if fr.head_sha == fr.upstream_sha {
-            report.branch = fr.branch.clone();
-            report.head_sha = Some(fr.head_sha.clone());
-            report.upstream_ref = Some(fr.upstream_ref.clone());
-            report.upstream_sha = Some(fr.upstream_sha.clone());
-            report.ancestry = Some(Ancestry::UpToDate);
-            report.risk = RiskLevel::UpToDate;
-            report.duration_ms = start.elapsed().as_millis();
-            return report;
-        }
-    }
-
-    let custom_rules = config::load_custom_rules_cached();
-
-    if let Some(fr) = fast_refs {
-        let head = fr.head_sha;
-        let up_sha = fr.upstream_sha;
-        let up_ref = fr.upstream_ref;
-
-        let (
-            status_opt,
-            ancestry_opt,
-            commits,
-            hist_authors,
-            sig_stats,
-            changed,
-            payload_findings,
-            truncated,
-            asset_findings,
-            symlink_findings,
-            lockfile_url_findings,
-            ext_findings,
-        ) = std::thread::scope(|s| {
-            let status_h = s.spawn(|| {
-                let st = git::status_v2_branch(&repo.path).ok();
-                let anc = match st.as_ref().and_then(|x| x.ahead_behind) {
-                    Some((a, b)) => Some((git::ancestry_from_counts(a, b), a, b)),
-                    None => git::check_ancestry(&repo.path, &head, &up_sha).ok(),
-                };
-                (st, anc)
-            });
-
-            let (
-                commits,
-                hist_authors,
-                sig_stats,
-                changed,
-                payload_f,
-                trunc,
-                asset_f,
-                sym_f,
-                lock_url_f,
-                ext_f,
-            ) = run_range_scan_pipeline(&repo.path, &head, &up_sha, opts, &custom_rules);
-
-            let (st, anc) = status_h.join().unwrap_or((None, None));
-            (
-                st, anc, commits, hist_authors, sig_stats, changed, payload_f, trunc, asset_f,
-                sym_f, lock_url_f, ext_f,
-            )
-        });
-
-        // Verify speculative HEAD matches live `git status` (guards against concurrent repo mutation)
-        let status_head_ok = status_opt
-            .as_ref()
-            .and_then(|st| st.head_sha.as_deref())
-            .map(|h| h == head)
-            .unwrap_or(true);
-
-        if status_head_ok {
-            if let Some((ancestry, ahead, behind)) = ancestry_opt {
-                report.branch = status_opt
-                    .as_ref()
-                    .and_then(|st| st.branch.clone())
-                    .or(fr.branch);
-                report.dirty = status_opt.as_ref().map(|st| st.dirty).unwrap_or(false);
-                report.head_sha = Some(head);
-                report.upstream_ref = Some(
-                    status_opt
-                        .as_ref()
-                        .and_then(|st| st.upstream_ref.clone())
-                        .unwrap_or(up_ref),
-                );
-                report.upstream_sha = Some(up_sha);
-                report.ancestry = Some(ancestry);
-                report.ahead = ahead;
-                report.behind = behind;
-
-                if behind == 0 && ancestry != Ancestry::Diverged {
-                    report.risk = RiskLevel::UpToDate;
-                    report.duration_ms = start.elapsed().as_millis();
-                    return report;
-                }
-
-                finalize_repo_report(
-                    &mut report,
-                    ancestry,
-                    commits,
-                    hist_authors,
-                    sig_stats,
-                    changed,
-                    payload_findings,
-                    truncated,
-                    asset_findings,
-                    symlink_findings,
-                    lockfile_url_findings,
-                    ext_findings,
-                    opts.cooldown_hours,
-                    start,
-                );
-                return report;
-            }
-        }
-    }
-
-    // Standard fallback path (custom refspecs, config.worktree, includeIf, etc.)
-    let status_fast = git::status_v2_branch(&repo.path).ok();
-    let head = match status_fast
+    if let Some(fr) = fast_refs
         .as_ref()
-        .and_then(|st| st.head_sha.clone())
-        .map(Ok)
-        .unwrap_or_else(|| git::rev_parse(&repo.path, "HEAD"))
+        .filter(|fr| fr.head_sha == fr.upstream_sha)
     {
-        Ok(h) => h,
+        report.branch = fr.branch.clone();
+        report.head_sha = Some(fr.head_sha.clone());
+        report.upstream_ref = Some(fr.upstream_ref.clone());
+        report.upstream_sha = Some(fr.upstream_sha.clone());
+        report.ancestry = Some(Ancestry::UpToDate);
+        report.risk = RiskLevel::UpToDate;
+        report.duration_ms = start.elapsed().as_millis();
+        return report;
+    }
+
+    let status = git::status_snapshot(&repo.path);
+    let st = match status {
+        Ok(st) => st,
         Err(e) => {
-            report.risk = RiskLevel::Error;
-            report.error = Some(format!("HEAD unreadable: {e}"));
+            report.error = Some(format!("git status failed: {e:#}"));
             report.duration_ms = start.elapsed().as_millis();
             return report;
         }
     };
+    let Some(head) = st.head_sha else {
+        report.error = Some("HEAD unreadable".into());
+        report.duration_ms = start.elapsed().as_millis();
+        return report;
+    };
     report.head_sha = Some(head.clone());
+    report.branch = st.branch;
+    report.dirty = st.dirty;
 
-    if let Some(ref st) = status_fast {
-        report.branch = st.branch.clone();
-        report.dirty = st.dirty;
-    } else {
-        report.branch = git::current_branch(&repo.path);
-        report.dirty = git::is_dirty(&repo.path);
-    }
-
-    let (up_ref, up_sha, ancestry, ahead, behind) = match status_fast
-        .as_ref()
-        .and_then(|st| st.upstream_ref.as_ref().zip(st.ahead_behind))
-    {
-        Some((u_ref, (a, b))) => {
-            let anc = git::ancestry_from_counts(a, b);
-            let u_sha = if a == 0 && b == 0 {
-                head.clone()
-            } else {
-                match git::resolve_ref_sha_fast(&repo.path, u_ref)
-                    .or_else(|| git::rev_parse(&repo.path, u_ref).ok())
-                {
-                    Some(s) => s,
-                    None => {
-                        report.risk = RiskLevel::Error;
-                        report.error = Some(format!("failed to resolve upstream ref {u_ref}"));
-                        report.duration_ms = start.elapsed().as_millis();
-                        return report;
-                    }
-                }
-            };
-            (u_ref.clone(), u_sha, anc, a, b)
+    // Status counts refer to mutable refs. Always compute ancestry for the exact
+    // pair of object IDs passed to the range scanner.
+    let upstream = match fast_refs {
+        Some(fr)
+            if fr.head_sha == head
+                && fr.branch == report.branch
+                && st.upstream_ref.as_ref() == Some(&fr.upstream_ref) =>
+        {
+            git::resolve_ref_sha_fast(&repo.path, &fr.upstream_ref)
+                .map(|sha| (fr.upstream_ref, sha))
+                .map(Ok)
+                .unwrap_or_else(|| git::resolve_upstream(&repo.path, report.branch.as_deref()))
         }
-        None => {
-            let (u_ref, u_sha) = match git::resolve_upstream(&repo.path, report.branch.as_deref()) {
-                Ok(u) => u,
-                Err(e) => {
-                    report.risk = RiskLevel::Error;
-                    report.error = Some(e.to_string());
-                    report.duration_ms = start.elapsed().as_millis();
-                    return report;
-                }
-            };
-            let (anc, a, b) = match git::check_ancestry(&repo.path, &head, &u_sha) {
-                Ok(v) => v,
-                Err(e) => {
-                    report.risk = RiskLevel::Error;
-                    report.error = Some(e.to_string());
-                    report.duration_ms = start.elapsed().as_millis();
-                    return report;
-                }
-            };
-            (u_ref, u_sha, anc, a, b)
+        _ => git::resolve_upstream(&repo.path, report.branch.as_deref()),
+    };
+    let (up_ref, up_sha) = match upstream {
+        Ok(value) => value,
+        Err(e) => {
+            report.error = Some(e.to_string());
+            report.duration_ms = start.elapsed().as_millis();
+            return report;
+        }
+    };
+    let (ancestry, ahead, behind) = match git::check_ancestry(&repo.path, &head, &up_sha) {
+        Ok(value) => value,
+        Err(e) => {
+            report.error = Some(e.to_string());
+            report.duration_ms = start.elapsed().as_millis();
+            return report;
         }
     };
 
@@ -2325,6 +2198,8 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
         return report;
     }
 
+    let custom_rules = config::load_custom_rules_cached();
+    let scan = run_range_scan_pipeline(&repo.path, &head, &up_sha, opts, &custom_rules);
     let (
         commits,
         hist_authors,
@@ -2336,7 +2211,14 @@ pub fn scan_repo(repo: &DiscoveredRepo, opts: &ScanOptions) -> RepoReport {
         symlink_findings,
         lockfile_url_findings,
         ext_findings,
-    ) = run_range_scan_pipeline(&repo.path, &head, &up_sha, opts, &custom_rules);
+    ) = match scan {
+        Ok(value) => value,
+        Err(e) => {
+            report.error = Some(format!("incomplete range scan: {e:#}"));
+            report.duration_ms = start.elapsed().as_millis();
+            return report;
+        }
+    };
 
     finalize_repo_report(
         &mut report,
@@ -2364,7 +2246,7 @@ fn run_range_scan_pipeline(
     up_sha: &str,
     opts: &ScanOptions,
     custom_rules: &[CompiledCustomRule],
-) -> (
+) -> anyhow::Result<(
     Vec<CommitInfo>,
     HashSet<String>,
     (usize, usize),
@@ -2375,9 +2257,9 @@ fn run_range_scan_pipeline(
     Vec<Finding>,
     Vec<Finding>,
     Vec<Finding>,
-) {
+)> {
     std::thread::scope(|s| {
-        let commits_h = s.spawn(|| git::incoming_commits(repo_path, head, up_sha).unwrap_or_default());
+        let commits_h = s.spawn(|| git::incoming_commits(repo_path, head, up_sha));
         let hist_h = s.spawn(|| git::historical_authors_and_sig_stats(repo_path, head));
         let diff_h = s.spawn(|| {
             let mut ps = PayloadScanner::new(custom_rules);
@@ -2388,12 +2270,11 @@ fn run_range_scan_pipeline(
                 |file, line_no, content| {
                     ps.scan_line(file, line_no, content);
                 },
-            )
-            .unwrap_or_else(|_| (false, HashSet::new()));
-            (ps.finish(), trunc, completed)
+            )?;
+            Ok::<_, anyhow::Error>((ps.finish(), trunc, completed))
         });
 
-        let changed = git::changed_files(repo_path, head, up_sha).unwrap_or_default();
+        let changed = git::changed_files(repo_path, head, up_sha)?;
 
         // Collect assets, symlinks, lockfiles, and workflows from `changed` using direct `new_oid`s.
         // For <= 32 assets, fold them into the SINGLE `cat_file_batch_mixed` call (saving a `git.exe` spawn!);
@@ -2437,142 +2318,152 @@ fn run_range_scan_pipeline(
             }
         }
 
-        let (payload_f, trunc, asset_f, sym_f, lock_url_f, ext_f) = std::thread::scope(|s2| {
-            let asset_h = if !inline_assets && !asset_indices.is_empty() {
-                let asset_ref = &asset_indices;
-                let changed_ref = &changed;
-                Some(s2.spawn(move || {
-                    let targets: Vec<(&str, String)> = asset_ref
-                        .iter()
-                        .map(|&ci| {
-                            let cf = &changed_ref[ci];
-                            let spec = cf
-                                .new_oid
-                                .clone()
-                                .unwrap_or_else(|| format!("{up_sha}:{}", cf.path));
-                            (cf.path.as_str(), spec)
-                        })
-                        .collect();
-                    let specs: Vec<&str> = targets.iter().map(|(_, sp)| sp.as_str()).collect();
-                    let mut findings = Vec::new();
-                    let _ = git::cat_file_batch_prefix_each(
-                        repo_path,
-                        &specs,
-                        ASSET_PREFIX_BYTES,
-                        |idx, bytes| {
-                            if let Some(f) = inspect_asset_bytes(targets[idx].0, bytes) {
-                                findings.push(f);
-                            }
-                        },
-                    );
-                    findings
-                }))
-            } else {
-                None
-            };
-
-            let mut sym_f = Vec::new();
-            let mut inline_asset_f = Vec::new();
-            let mut lock_owned: Vec<(String, Vec<u8>)> = Vec::new();
-            let mut wf_owned: Vec<(String, Vec<u8>)> = Vec::new();
-
-            if !specs_owned.is_empty() {
-                let reqs: Vec<(&str, usize, bool)> = specs_owned
-                    .iter()
-                    .map(|(sp, max_b, pref, _, _)| (sp.as_str(), *max_b, *pref))
-                    .collect();
-                let _ = git::cat_file_batch_mixed(repo_path, &reqs, |idx, _oid, _otype, bytes| {
-                    let (_, _, _, kind, ci) = specs_owned[idx];
-                    let path = &changed[ci].path;
-                    match kind {
-                        0 => {
-                            if let Some(f) = inspect_symlink_target(path, bytes) {
-                                sym_f.push(f);
-                            }
-                        }
-                        1 => lock_owned.push((path.clone(), bytes.to_vec())),
-                        2 => wf_owned.push((path.clone(), bytes.to_vec())),
-                        3 => {
-                            if let Some(f) = inspect_asset_bytes(path, bytes) {
-                                inline_asset_f.push(f);
-                            }
-                        }
-                        _ => {}
-                    }
-                });
-            }
-
-            let lock_refs: Vec<(&str, &[u8])> = lock_owned
-                .iter()
-                .map(|(p, b)| (p.as_str(), b.as_slice()))
-                .collect();
-            let wf_refs: Vec<(&str, &[u8])> = wf_owned
-                .iter()
-                .map(|(p, b)| (p.as_str(), b.as_slice()))
-                .collect();
-
-            let (mut payload_f, trunc, lock_url_f, ext_f) = std::thread::scope(|s3| {
-                let ext_h = if opts.run_external && (!wf_refs.is_empty() || !lock_refs.is_empty()) {
-                    Some(
-                        s3.spawn(|| external::run_external_scanners_from_blobs(&wf_refs, &lock_refs)),
-                    )
+        let (payload_f, trunc, asset_f, sym_f, lock_url_f, ext_f) =
+            std::thread::scope(|s2| -> anyhow::Result<_> {
+                let asset_h = if !inline_assets && !asset_indices.is_empty() {
+                    let asset_ref = &asset_indices;
+                    let changed_ref = &changed;
+                    Some(s2.spawn(move || {
+                        let targets: Vec<(&str, String)> = asset_ref
+                            .iter()
+                            .map(|&ci| {
+                                let cf = &changed_ref[ci];
+                                let spec = cf
+                                    .new_oid
+                                    .clone()
+                                    .unwrap_or_else(|| format!("{up_sha}:{}", cf.path));
+                                (cf.path.as_str(), spec)
+                            })
+                            .collect();
+                        let specs: Vec<&str> = targets.iter().map(|(_, sp)| sp.as_str()).collect();
+                        let mut findings = Vec::new();
+                        git::cat_file_batch_prefix_each(
+                            repo_path,
+                            &specs,
+                            ASSET_PREFIX_BYTES,
+                            |idx, bytes| {
+                                if let Some(f) = inspect_asset_bytes(targets[idx].0, bytes) {
+                                    findings.push(f);
+                                }
+                            },
+                        )?;
+                        Ok::<_, anyhow::Error>(findings)
+                    }))
                 } else {
                     None
                 };
-                let lock_url_f = external::scan_lockfile_untrusted_urls_blobs(&lock_refs);
+                let mut sym_f = Vec::new();
+                let mut inline_asset_f = Vec::new();
+                let mut lock_owned: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut wf_owned: Vec<(String, Vec<u8>)> = Vec::new();
 
-                // Join primary diff stream and IMMEDIATELY run anti-stuffing pass ONLY on high-priority
-                // files not already completely scanned in pass 1 — overlapping with `ext_h`!
-                let (mut payload_f, trunc, completed_files) =
-                    diff_h.join().unwrap_or_else(|_| (Vec::new(), false, HashSet::new()));
-                if trunc {
-                    let high_prio_paths: Vec<&str> = changed
+                if !specs_owned.is_empty() {
+                    let reqs: Vec<(&str, usize, bool)> = specs_owned
                         .iter()
-                        .filter(|cf| {
-                            cf.status != "D"
-                                && !completed_files.contains(cf.path.as_str())
-                                && is_high_priority_diff_path(&cf.path)
-                        })
-                        .map(|cf| cf.path.as_str())
+                        .map(|(sp, max_b, pref, _, _)| (sp.as_str(), *max_b, *pref))
                         .collect();
-                    if !high_prio_paths.is_empty() {
-                        let mut ps2 = PayloadScanner::new(custom_rules);
-                        let _ = git::stream_added_diff_for_files(
-                            repo_path,
-                            head,
-                            up_sha,
-                            &high_prio_paths,
-                            |file, line_no, content| {
-                                ps2.scan_line(file, line_no, content);
-                            },
-                        );
-                        let mut seen: HashMap<(String, String), usize> = payload_f
-                            .iter()
-                            .enumerate()
-                            .map(|(i, f)| {
-                                ((f.code.clone(), f.file.clone().unwrap_or_default()), i)
-                            })
-                            .collect();
-                        for f in ps2.finish() {
-                            push_unique(&mut payload_f, &mut seen, f);
+                    git::cat_file_batch_mixed(repo_path, &reqs, |idx, _oid, _otype, bytes| {
+                        let (_, _, _, kind, ci) = specs_owned[idx];
+                        let path = &changed[ci].path;
+                        match kind {
+                            0 => {
+                                if let Some(f) = inspect_symlink_target(path, bytes) {
+                                    sym_f.push(f);
+                                }
+                            }
+                            1 => lock_owned.push((path.clone(), bytes.to_vec())),
+                            2 => wf_owned.push((path.clone(), bytes.to_vec())),
+                            3 => {
+                                if let Some(f) = inspect_asset_bytes(path, bytes) {
+                                    inline_asset_f.push(f);
+                                }
+                            }
+                            _ => {}
                         }
-                    }
+                    })?;
                 }
 
-                let ext_f = ext_h.and_then(|h| h.join().ok()).unwrap_or_default();
-                (payload_f, trunc, lock_url_f, ext_f)
-            });
+                let lock_refs: Vec<(&str, &[u8])> = lock_owned
+                    .iter()
+                    .map(|(p, b)| (p.as_str(), b.as_slice()))
+                    .collect();
+                let wf_refs: Vec<(&str, &[u8])> = wf_owned
+                    .iter()
+                    .map(|(p, b)| (p.as_str(), b.as_slice()))
+                    .collect();
 
-            let mut asset_f = asset_h.and_then(|h| h.join().ok()).unwrap_or_default();
-            asset_f.extend(inline_asset_f);
-            let _ = &mut payload_f;
-            (payload_f, trunc, asset_f, sym_f, lock_url_f, ext_f)
-        });
+                let (payload_f, trunc, lock_url_f, ext_f) =
+                    std::thread::scope(|s3| -> anyhow::Result<_> {
+                        let ext_h = if opts.run_external
+                            && (!wf_refs.is_empty() || !lock_refs.is_empty())
+                        {
+                            Some(s3.spawn(|| {
+                                external::run_external_scanners_from_blobs(&wf_refs, &lock_refs)
+                            }))
+                        } else {
+                            None
+                        };
+                        let lock_url_f = external::scan_lockfile_untrusted_urls_blobs(&lock_refs);
 
-        let commits = commits_h.join().unwrap_or_default();
+                        // Join primary diff stream and IMMEDIATELY run anti-stuffing pass ONLY on high-priority
+                        // files not already completely scanned in pass 1 — overlapping with `ext_h`!
+                        let (mut payload_f, trunc, completed_files) = diff_h
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("diff worker stopped"))??;
+                        if trunc {
+                            let high_prio_paths: Vec<&str> = changed
+                                .iter()
+                                .filter(|cf| {
+                                    cf.status != "D"
+                                        && !completed_files.contains(cf.path.as_str())
+                                        && is_high_priority_diff_path(&cf.path)
+                                })
+                                .map(|cf| cf.path.as_str())
+                                .collect();
+                            if !high_prio_paths.is_empty() {
+                                let mut ps2 = PayloadScanner::new(custom_rules);
+                                git::stream_added_diff_for_files(
+                                    repo_path,
+                                    head,
+                                    up_sha,
+                                    &high_prio_paths,
+                                    |file, line_no, content| {
+                                        ps2.scan_line(file, line_no, content);
+                                    },
+                                )?;
+                                let mut seen: HashMap<(String, String), usize> = payload_f
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, f)| {
+                                        ((f.code.clone(), f.file.clone().unwrap_or_default()), i)
+                                    })
+                                    .collect();
+                                for f in ps2.finish() {
+                                    push_unique(&mut payload_f, &mut seen, f);
+                                }
+                            }
+                        }
+
+                        let ext_f = ext_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                        Ok((payload_f, trunc, lock_url_f, ext_f))
+                    })?;
+
+                let mut asset_f = match asset_h {
+                    Some(handle) => handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("asset worker stopped"))??,
+                    None => Vec::new(),
+                };
+                asset_f.extend(inline_asset_f);
+                Ok((payload_f, trunc, asset_f, sym_f, lock_url_f, ext_f))
+            })?;
+
+        let commits = commits_h
+            .join()
+            .map_err(|_| anyhow::anyhow!("commit worker stopped"))??;
         let (hist_authors, sig_stats) = hist_h.join().unwrap_or_default();
 
-        (
+        Ok((
             commits,
             hist_authors,
             sig_stats,
@@ -2583,7 +2474,7 @@ fn run_range_scan_pipeline(
             sym_f,
             lock_url_f,
             ext_f,
-        )
+        ))
     })
 }
 
@@ -2621,7 +2512,7 @@ fn finalize_repo_report(
 
     let now_ts = Utc::now().timestamp();
     if let Some(ts) = commits.iter().map(|c| c.timestamp).max() {
-        let age_h = ((now_ts - ts).max(0) as f64) / 3600.0;
+        let age_h = (now_ts.saturating_sub(ts).max(0) as f64) / 3600.0;
         report.newest_commit_age_hours = Some((age_h * 10.0).round() / 10.0);
     }
 
@@ -2694,7 +2585,7 @@ fn analyze_metadata_and_surface(
     // --- LAYER 1: COOLDOWN GUARD ---
     if cooldown_hours > 0 {
         if let Some(newest) = commits.iter().max_by_key(|c| c.timestamp) {
-            let age_secs = (now_ts - newest.timestamp).max(0) as u64;
+            let age_secs = now_ts.saturating_sub(newest.timestamp).max(0) as u64;
             let age_hours = age_secs as f64 / 3600.0;
             if age_hours < cooldown_hours as f64 {
                 findings.push(Finding {
@@ -3706,7 +3597,7 @@ fn is_entropy_token_byte(b: u8) -> bool {
 /// occur (`log2(22) = 4.459 < 4.5`), and iterates only `[b'+'..=b'z']` (80 entries vs 256).
 #[inline]
 fn ascii_token_entropy_ge_45(bytes: &[u8]) -> bool {
-    let mut counts = [0u32; 128];
+    let mut counts = [0usize; 128];
     let mut distinct = 0u32;
     for &b in bytes {
         let idx = b as usize;
@@ -3773,50 +3664,42 @@ pub fn short_sha(s: &str, max_chars: usize) -> String {
 
 /// Strips ANSI CSI (`\x1b[...`), OSC (`\x1b]...BEL/ST`), and C1 CSI (`\u{009B}...`) terminal
 /// escape sequences completely so hostile repos cannot spoof output or trigger OSC 52/8 attacks.
-fn strip_ansi_escapes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn strip_ansi_escapes(s: &str) -> impl Iterator<Item = char> + '_ {
     let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            match it.peek().copied() {
-                Some('[') => {
-                    it.next();
-                    for ch in it.by_ref() {
-                        let b = ch as u32;
-                        if (0x40..=0x7E).contains(&b) {
-                            break;
+    std::iter::from_fn(move || {
+        while let Some(c) = it.next() {
+            if c == '\x1b' {
+                match it.next() {
+                    Some('[') => skip_csi(&mut it),
+                    Some(']') => {
+                        while let Some(ch) = it.next() {
+                            if ch == '\x07' {
+                                break;
+                            }
+                            if ch == '\x1b' && it.peek() == Some(&'\\') {
+                                it.next();
+                                break;
+                            }
                         }
                     }
+                    _ => {}
                 }
-                Some(']') => {
-                    it.next();
-                    while let Some(ch) = it.next() {
-                        if ch == '\x07' {
-                            break;
-                        }
-                        if ch == '\x1b' && it.peek() == Some(&'\\') {
-                            it.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    it.next();
-                }
-                None => {}
+            } else if c == '\u{009B}' {
+                skip_csi(&mut it);
+            } else {
+                return Some(c);
             }
-        } else if c == '\u{009B}' {
-            for ch in it.by_ref() {
-                let b = ch as u32;
-                if (0x40..=0x7E).contains(&b) {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
+        }
+        None
+    })
+}
+
+fn skip_csi(chars: &mut impl Iterator<Item = char>) {
+    for ch in chars {
+        if ('@'..='~').contains(&ch) {
+            break;
         }
     }
-    out
 }
 
 #[inline]
@@ -3842,28 +3725,30 @@ fn is_dangerous_invisible(cp: u32) -> bool {
 /// Strictly strips ANSI/OSC escapes and invisible Unicode (Tags, Variation Selectors Supp,
 /// BiDi, zero-width, control chars) before returning single-line snippets to terminals/AI agents.
 pub fn sanitize_for_agent(s: &str, max_chars: usize) -> String {
-    let cleaned = strip_ansi_escapes(s);
-    cleaned
-        .trim()
-        .chars()
-        .map(|c| {
-            let cp = c as u32;
-            if is_dangerous_invisible(cp) || (c.is_control() && c != ' ') {
-                '?'
-            } else {
-                c
-            }
-        })
-        .take(max_chars)
-        .collect()
+    let mut chars = strip_ansi_escapes(s).skip_while(|c| c.is_whitespace());
+    let mut out = String::new();
+    let mut trimmed_len = 0;
+    for c in chars.by_ref().take(max_chars) {
+        let cleaned = if is_dangerous_invisible(c as u32) || c.is_control() {
+            '?'
+        } else {
+            c
+        };
+        out.push(cleaned);
+        if !c.is_whitespace() {
+            trimmed_len = out.len();
+        }
+    }
+    if trimmed_len != out.len() && !chars.any(|c| !c.is_whitespace()) {
+        out.truncate(trimmed_len);
+    }
+    out
 }
 
 /// Multiline variant preserving `\n` and `\t` (while stripping ANSI/OSC, `\r`, BiDi, Tags,
 /// and invisible prompt-injection chars) for diff excerpts returned to agents or LLMs.
 pub fn sanitize_multiline_for_agent(s: &str, max_chars: usize) -> String {
-    let cleaned = strip_ansi_escapes(s);
-    cleaned
-        .chars()
+    strip_ansi_escapes(s)
         .filter(|&c| c != '\r')
         .map(|c| {
             let cp = c as u32;
@@ -3880,6 +3765,55 @@ pub fn sanitize_multiline_for_agent(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_single_lines_have_bounded_scan_time_and_utf8_safe_snippets() {
+        // Warm the regex groups before comparing steady-state single-line costs.
+        PayloadScanner::new(&[]).scan_line("AGENTS.md", 1, "<!-- sample comment -->");
+        PayloadScanner::new(&[]).scan_line("ordinary.txt", 1, "eval(curl example)");
+        PayloadScanner::new(&[]).scan_line("postcss.config.js", 1, "module.exports = {}");
+        for (file, unit) in [
+            ("ordinary.txt", " "),
+            ("ordinary.txt", "\t"),
+            ("ordinary.txt", "eval("),
+            ("ordinary.txt", "curl "),
+            ("AGENTS.md", "<!--"),
+            ("ordinary.txt", "\\x41"),
+            ("postcss.config.js", "eval("),
+            (
+                "ordinary.txt",
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+            ),
+            ("ordinary.txt", "é\u{200b}\u{202e}"),
+        ] {
+            let line = unit.repeat((2 * 1024 * 1024) / unit.len());
+            let mut scanner = PayloadScanner::new(&[]);
+            let start = Instant::now();
+            scanner.scan_line(file, 1, &line);
+            let elapsed = start.elapsed();
+            eprintln!("{file} {unit:.8?}: {elapsed:?}");
+            // Timing under debug/CI scheduling has generous headroom. The release
+            // timings can also be measured with this same test and --nocapture.
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "{file}: {elapsed:?}"
+            );
+            assert!(sanitize_for_agent(&line, 140).chars().count() <= 140);
+            assert_eq!(has_offscreen_padding(line.as_bytes()), matches!(unit, " " | "\t"));
+            assert_eq!(has_high_entropy_blob(&line), unit.starts_with("ABC"));
+            let tail = extract_offscreen_tail(&line);
+            assert!(tail.len() <= line.len());
+        }
+        assert_eq!(sanitize_for_agent(" \x1b[31m🦀 \t\x1b[0m", 2), "🦀");
+        assert_eq!(sanitize_for_agent(" \x1b[31m🦀 \té", 2), "🦀 ");
+        assert_eq!(
+            extract_offscreen_tail(&format!("{}🦀", " ".repeat(120))),
+            "🦀"
+        );
+        let mut scanner = PayloadScanner::new(&[]);
+        scanner.scan_line("main.js", usize::MAX, "eval(");
+        scanner.scan_line("main.js", 1, "1234)");
+    }
 
     fn mk_commit(sha: &str, email: &str, ts: i64, sig: &str) -> CommitInfo {
         CommitInfo {

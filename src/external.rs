@@ -4,9 +4,9 @@ use crate::scanner::{self, Finding, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,7 @@ fn osv_http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .timeout_connect(external_timeout())
             .timeout(external_timeout())
             .build()
     })
@@ -235,7 +236,11 @@ fn scan_lockfile_url_items(repo: &Path, items: &[(String, String, String)]) -> V
 /// Extracts the normalized host from an `https://` URL (rejects plaintext `http://` and `@` userinfo).
 pub fn extract_https_host(url: &str) -> Option<String> {
     let trimmed = url.trim();
-    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let rest = if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
+    {
         &trimmed[8..]
     } else {
         return None;
@@ -904,29 +909,9 @@ fn write_in_memory_blobs_to_dir(
 }
 
 fn run_cmd_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut out = stdout;
-        let _ = out.read_to_end(&mut buf);
-        buf
-    });
-
-    match git::wait_child_with_timeout(&mut child, timeout) {
-        Ok(Some(_)) => reader.join().ok(),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            None
-        }
-    }
+    crate::process::capture(&mut cmd, timeout, 16 * 1024 * 1024, None)
+        .ok()
+        .map(|out| out.stdout)
 }
 
 fn run_zizmor_from_blobs(items: &[(&str, &[u8])]) -> Vec<Finding> {
@@ -1126,6 +1111,7 @@ type OsvPkgKey = (String, String, String);
 
 const DEFAULT_OSV_CACHE_TTL_SECS: u64 = 900; // 15 minutes
 const MAX_OSV_CACHE_ENTRIES: usize = 25_000;
+const MAX_OSV_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 struct OsvCacheState {
     cache_path: Option<PathBuf>,
@@ -1155,7 +1141,18 @@ fn load_osv_disk_cache(path: &Path, now: u64, ttl: u64) -> HashMap<OsvPkgKey, (u
     if ttl == 0 {
         return map;
     }
-    let Ok(raw) = fs::read_to_string(path) else {
+    // A companion lock also serializes readers on WSL mounts, where an
+    // overlapping rename can briefly make the target unavailable.
+    let Ok(_lock) = crate::file_lock::open_locked(&path.with_extension("tsv.lock"), true) else {
+        return map;
+    };
+    let Ok(file) = fs::File::open(path) else {
+        return map;
+    };
+    let Ok(raw) = crate::process::read_limited(file, MAX_OSV_CACHE_BYTES) else {
+        return map;
+    };
+    let Ok(raw) = std::str::from_utf8(&raw) else {
         return map;
     };
     for line in raw.lines() {
@@ -1172,7 +1169,7 @@ fn load_osv_disk_cache(path: &Path, now: u64, ttl: u64) -> HashMap<OsvPkgKey, (u
         let Ok(ts) = ts_s.parse::<u64>() else {
             continue;
         };
-        if now.saturating_sub(ts) >= ttl {
+        if ts > now || now - ts >= ttl {
             continue;
         }
         let ids: Vec<String> = if ids_s.is_empty() {
@@ -1184,7 +1181,13 @@ fn load_osv_disk_cache(path: &Path, now: u64, ttl: u64) -> HashMap<OsvPkgKey, (u
                 .map(|s| s.to_string())
                 .collect()
         };
-        map.insert((eco.to_string(), name.to_string(), ver.to_string()), (ts, ids));
+        map.insert(
+            (eco.to_string(), name.to_string(), ver.to_string()),
+            (ts, ids),
+        );
+        if map.len() >= MAX_OSV_CACHE_ENTRIES {
+            break;
+        }
     }
     map
 }
@@ -1198,8 +1201,12 @@ fn save_osv_disk_cache(
     if ttl == 0 {
         return;
     }
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if fs::create_dir_all(parent).is_err() {
+        return;
     }
     let mut buf = String::with_capacity(entries.len() * 48);
     for ((eco, name, ver), (ts, ids)) in entries {
@@ -1209,6 +1216,7 @@ fn save_osv_disk_cache(
         if eco.contains(['\t', '\n', '\r'])
             || name.contains(['\t', '\n', '\r'])
             || ver.contains(['\t', '\n', '\r'])
+            || ids.iter().any(|id| id.contains([',', '\t', '\n', '\r']))
         {
             continue;
         }
@@ -1227,11 +1235,18 @@ fn save_osv_disk_cache(
             buf.push_str(id);
         }
         buf.push('\n');
+        if buf.len() > MAX_OSV_CACHE_BYTES {
+            return;
+        }
     }
-    let tmp_path = path.with_extension(format!("tsv.{}.tmp", std::process::id()));
-    if fs::write(&tmp_path, buf.as_bytes()).is_ok() && fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::write(path, buf.as_bytes());
-        let _ = fs::remove_file(&tmp_path);
+    let Ok(_lock) = crate::file_lock::open_locked(&path.with_extension("tsv.lock"), true) else {
+        return;
+    };
+    // A unique same-directory file lets readers see a complete old or new snapshot.
+    if let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent) {
+        if temp.write_all(buf.as_bytes()).is_ok() {
+            let _ = temp.persist(path);
+        }
     }
 }
 
@@ -1291,15 +1306,25 @@ fn query_osv_batch_native(
     // Splitting into parallel 200-package batches cuts cold large-lockfile lookup from ~2.4s to ~0.85s!
     const CHUNK_SIZE: usize = 200;
     const MAX_CONCURRENT_CHUNKS: usize = 6;
-    let mut any_failed = false;
+    const MAX_QUERIES_PER_SCAN: usize = CHUNK_SIZE * MAX_CONCURRENT_CHUNKS * 5;
+    let mut any_failed = uncached_keys.len() > MAX_QUERIES_PER_SCAN;
+    if any_failed {
+        uncached_keys.sort_unstable();
+        uncached_keys.truncate(MAX_QUERIES_PER_SCAN);
+    }
 
     if !uncached_keys.is_empty() {
+        let started = std::time::Instant::now();
         let chunks: Vec<&[OsvPkgKey]> = uncached_keys.chunks(CHUNK_SIZE).collect();
         let mut chunk_results: Vec<Option<Vec<Vec<String>>>> = Vec::with_capacity(chunks.len());
         if chunks.len() == 1 {
             chunk_results.push(post_osv_chunk_per_pkg(chunks[0]));
         } else {
             for wave in chunks.chunks(MAX_CONCURRENT_CHUNKS) {
+                if started.elapsed() >= external_timeout() {
+                    any_failed = true;
+                    break;
+                }
                 let wave_res: Vec<Option<Vec<Vec<String>>>> = std::thread::scope(|s| {
                     let handles: Vec<_> = wave
                         .iter()
@@ -1340,7 +1365,10 @@ fn query_osv_batch_native(
                         guard.entries.clear();
                     }
                 }
-                for (k, v) in new_cache_entries {
+                for (k, v) in new_cache_entries
+                    .into_iter()
+                    .take(MAX_OSV_CACHE_ENTRIES.saturating_sub(guard.entries.len()))
+                {
                     guard.entries.insert(k, (now, v));
                 }
                 if ttl > 0 {
@@ -1404,7 +1432,7 @@ fn query_osv_batch_native(
             severity: Severity::Info,
             title: "OSV.dev batch API partially or fully unavailable (local scans completed)".into(),
             detail: format!(
-                "One or more OSV.dev batch queries failed for {} package(s) within {}s",
+                "Some of {} package(s) could not be checked within the OSV.dev request and time budgets ({}s per request)",
                 pkgs.len(),
                 external_timeout().as_secs()
             ),
@@ -1474,7 +1502,8 @@ fn post_osv_chunk_per_pkg(keys: &[OsvPkgKey]) -> Option<Vec<Vec<String>>> {
         .send_bytes(&body_bytes)
         .ok()?;
 
-    let body: OsvBatchResp = resp.into_json().ok()?;
+    let response = crate::process::read_limited(resp.into_reader(), 4 * 1024 * 1024).ok()?;
+    let body: OsvBatchResp = serde_json::from_slice(&response).ok()?;
     if body.results.len() != keys.len() {
         return None;
     }
@@ -1854,6 +1883,55 @@ fn run_osv_scanner_on_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_host_parser_rejects_non_ascii_prefix_without_panicking() {
+        assert_eq!(extract_https_host("пример://example.test"), None);
+        assert_eq!(extract_https_host("ab😀é://example.test"), None);
+        assert_eq!(
+            extract_https_host("HTTPS://example.test/file").as_deref(),
+            Some("example.test")
+        );
+    }
+
+    #[test]
+    fn osv_cache_concurrent_writers_publish_complete_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("osv-cache.tsv");
+        let snapshot = |tag: usize| -> HashMap<_, _> {
+            (0..100)
+                .map(|pkg| {
+                    (
+                        ("npm".into(), pkg.to_string(), "1".into()),
+                        (10, vec![tag.to_string()]),
+                    )
+                })
+                .collect()
+        };
+        save_osv_disk_cache(&path, &snapshot(0), 10, 60);
+        assert_eq!(load_osv_disk_cache(&path, 10, 60), snapshot(0));
+        std::thread::scope(|scope| {
+            for tag in 1..=8 {
+                let path = &path;
+                let entries = snapshot(tag);
+                scope.spawn(move || {
+                    for _ in 0..8 {
+                        save_osv_disk_cache(path, &entries, 10, 60);
+                    }
+                });
+            }
+            for _ in 0..40 {
+                let data = load_osv_disk_cache(&path, 10, 60);
+                assert_eq!(data.len(), 100);
+                let first = &data.values().next().unwrap().1;
+                assert!(data.values().all(|(_, tag)| tag == first));
+            }
+        });
+        assert_eq!(load_osv_disk_cache(&path, 10, 60).len(), 100);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+        save_osv_disk_cache(&path, &snapshot(9), 10, 60);
+        assert_eq!(load_osv_disk_cache(&path, 10, 60), snapshot(9));
+    }
 
     #[test]
     fn parses_npm_pnpm_cargo_and_python_lockfiles_and_catches_url_hijack() {

@@ -1,11 +1,13 @@
 use crate::config::Config;
+use crate::process::{self, TimedChild};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,93 +142,14 @@ fn hardened_git_cmd(repo: Option<&Path>, allow_local_protocol: bool) -> Command 
     cmd
 }
 
-/// Waits for a child process with zero-polling native OS wake on Windows (`WaitForSingleObject`)
-/// and low-latency exponential backoff (1ms..15ms) on Unix.
-#[cfg(windows)]
-pub(crate) fn wait_child_with_timeout(
-    child: &mut std::process::Child,
-    timeout: std::time::Duration,
-) -> io::Result<Option<std::process::ExitStatus>> {
-    use std::os::windows::io::AsRawHandle;
-    const WAIT_OBJECT_0: u32 = 0x0000_0000;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
-    extern "system" {
-        fn WaitForSingleObject(handle: *mut std::ffi::c_void, dw_milliseconds: u32) -> u32;
-    }
-    let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
-    let res = unsafe { WaitForSingleObject(child.as_raw_handle(), ms) };
-    match res {
-        WAIT_OBJECT_0 => child.wait().map(Some),
-        WAIT_TIMEOUT => Ok(None),
-        _ => child.try_wait(),
-    }
-}
+const GIT_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_GIT_STDOUT: usize = 32 * 1024 * 1024;
+const MAX_GIT_STDERR: usize = 1024 * 1024;
+pub(crate) const UNKNOWN_BLOB_SIZE: u64 = u64::MAX;
 
-#[cfg(not(windows))]
-pub(crate) fn wait_child_with_timeout(
-    child: &mut std::process::Child,
-    timeout: std::time::Duration,
-) -> io::Result<Option<std::process::ExitStatus>> {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut sleep_ms = 1u64;
-    loop {
-        match child.try_wait()? {
-            Some(st) => return Ok(Some(st)),
-            None => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    return Ok(None);
-                }
-                let rem = deadline.saturating_duration_since(now);
-                std::thread::sleep(rem.min(std::time::Duration::from_millis(sleep_ms)));
-                sleep_ms = (sleep_ms * 2).min(15);
-            }
-        }
-    }
-}
-
-fn run_cmd_with_timeout(mut cmd: Command, timeout: std::time::Duration, label: &str) -> Result<Output> {
-    use std::io::Read;
-    use std::process::Stdio;
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn {label}"))?;
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_t = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe.take() {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe.take() {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let status = match wait_child_with_timeout(&mut child, timeout)? {
-        Some(st) => st,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_t.join();
-            let _ = err_t.join();
-            return Err(anyhow!("{label} timed out after {}s", timeout.as_secs()));
-        }
-    };
-    let stdout = out_t.join().unwrap_or_default();
-    let stderr = err_t.join().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+fn run_cmd_with_timeout(mut cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
+    process::capture(&mut cmd, timeout, MAX_GIT_STDOUT, Some(MAX_GIT_STDERR))
+        .map_err(|e| anyhow!("{label}: {e}"))
 }
 
 /// Runs a hardened git command inside `repo` with fsmonitor disabled, hooks neutralized,
@@ -236,7 +159,7 @@ pub fn run_git(repo: &Path, args: &[&str], allow_local_protocol: bool) -> Result
     cmd.args(args);
     run_cmd_with_timeout(
         cmd,
-        std::time::Duration::from_secs(45),
+        GIT_TIMEOUT,
         &format!("git {:?} in {}", args, repo.display()),
     )
 }
@@ -244,11 +167,7 @@ pub fn run_git(repo: &Path, args: &[&str], allow_local_protocol: bool) -> Result
 pub fn run_git_global(args: &[&str], allow_local_protocol: bool) -> Result<Output> {
     let mut cmd = hardened_git_cmd(None, allow_local_protocol);
     cmd.args(args);
-    run_cmd_with_timeout(
-        cmd,
-        std::time::Duration::from_secs(90),
-        &format!("git {:?}", args),
-    )
+    run_cmd_with_timeout(cmd, Duration::from_secs(90), &format!("git {:?}", args))
 }
 
 pub fn run_git_stdout(repo: &Path, args: &[&str], allow_local_protocol: bool) -> Result<String> {
@@ -274,6 +193,21 @@ pub fn ancestry_from_counts(ahead: usize, behind: usize) -> Ancestry {
     }
 }
 
+fn read_git_metadata(path: &Path, max_bytes: usize) -> io::Result<String> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected Git metadata file",
+        ));
+    }
+    String::from_utf8(process::read_limited(File::open(path)?, max_bytes)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+const MAX_REF_BYTES: usize = 64 * 1024;
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+const MAX_PACKED_REFS_BYTES: usize = 8 * 1024 * 1024;
+
 /// Resolves the actual `.git` directory for a repository (supports standard `.git/` dirs
 /// as well as worktree/submodule `.git` pointer files).
 fn resolve_git_dir(repo: &Path) -> Option<PathBuf> {
@@ -282,7 +216,7 @@ fn resolve_git_dir(repo: &Path) -> Option<PathBuf> {
         return Some(dot_git);
     }
     if dot_git.is_file() {
-        let raw = fs::read_to_string(&dot_git).ok()?;
+        let raw = read_git_metadata(&dot_git, MAX_REF_BYTES).ok()?;
         let line = raw.lines().next()?.trim();
         let rel = line.strip_prefix("gitdir:")?.trim();
         let p = PathBuf::from(rel);
@@ -294,7 +228,7 @@ fn resolve_git_dir(repo: &Path) -> Option<PathBuf> {
 /// Resolves the shared `commondir` for linked Git worktrees (falls back to `git_dir` itself).
 fn resolve_common_dir(git_dir: &Path) -> PathBuf {
     let commondir_file = git_dir.join("commondir");
-    if let Ok(raw) = fs::read_to_string(&commondir_file) {
+    if let Ok(raw) = read_git_metadata(&commondir_file, MAX_REF_BYTES) {
         let rel = raw.trim();
         if !rel.is_empty() {
             let p = PathBuf::from(rel);
@@ -309,7 +243,7 @@ fn resolve_common_dir(git_dir: &Path) -> PathBuf {
 }
 
 /// Strips inline `#`/`;` comments outside double quotes and returns the `[section]` header text.
-fn parse_git_config_section(line: &str) -> Option<&str> {
+fn parse_git_config_section(line: &str) -> Option<(&str, &str)> {
     if !line.starts_with('[') {
         return None;
     }
@@ -330,7 +264,7 @@ fn parse_git_config_section(line: &str) -> Option<&str> {
         }
         if !in_quotes {
             if ch == ']' {
-                return Some(line[1..idx].trim());
+                return Some((line[1..idx].trim(), line[idx + 1..].trim_start()));
             }
             if ch == '#' || ch == ';' {
                 return None;
@@ -360,7 +294,7 @@ fn read_origin_url_fast(repo: &Path) -> Option<Option<String>> {
         return None;
     }
     let common_dir = resolve_common_dir(&git_dir);
-    let cfg_text = fs::read_to_string(common_dir.join("config")).ok()?;
+    let cfg_text = read_git_metadata(&common_dir.join("config"), MAX_CONFIG_BYTES).ok()?;
 
     let mut in_origin = false;
     let mut found_url: Option<String> = None;
@@ -370,8 +304,19 @@ fn read_origin_url_fast(repo: &Path) -> Option<Option<String>> {
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if let Some(inner) = parse_git_config_section(line) {
+        if line.ends_with('\\') || line.contains('\0') {
+            return None;
+        }
+        if line.starts_with('[') {
+            let (inner, remainder) = parse_git_config_section(line)?;
+            if !(remainder.is_empty() || remainder.starts_with(['#', ';'])) || inner.contains('\\')
+            {
+                return None;
+            }
             let (sec_name, sub_name) = split_section_header(inner);
+            if sec_name.contains('.') {
+                return None;
+            }
             if sec_name.eq_ignore_ascii_case("include")
                 || sec_name.eq_ignore_ascii_case("includeif")
                 || sec_name.eq_ignore_ascii_case("url")
@@ -384,7 +329,7 @@ fn read_origin_url_fast(repo: &Path) -> Option<Option<String>> {
         if in_origin && found_url.is_none() {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("url") {
-                    let val = unescape_git_config_val(v);
+                    let val = unescape_git_config_val(v)?;
                     if !val.is_empty() {
                         // Bail out to `git` if URL looks like a global `insteadOf` alias (no `://`, `@`, or local path)
                         let looks_resolved = val.contains("://")
@@ -411,33 +356,55 @@ fn read_origin_url_fast(repo: &Path) -> Option<Option<String>> {
     Some(found_url)
 }
 
-fn unescape_git_config_val(raw: &str) -> String {
+fn unescape_git_config_val(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
     let mut in_quotes = false;
-    let mut chars = raw.trim().chars();
+    let mut end = 0;
+    let mut chars = raw.trim_start_matches([' ', '\t']).chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => in_quotes = !in_quotes,
-            '\\' => match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            },
+            '"' => {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            '\\' => {
+                out.push(match chars.next()? {
+                    '\\' => '\\',
+                    '"' => '"',
+                    'n' => '\n',
+                    't' => '\t',
+                    'b' => '\u{8}',
+                    _ => return None,
+                });
+            }
             '#' | ';' if !in_quotes => break,
+            ' ' | '\t' if !in_quotes => {
+                out.push(c);
+                continue;
+            }
             _ => out.push(c),
         }
+        end = out.len();
     }
-    out.trim().to_string()
+    out.truncate(end);
+    (!in_quotes).then_some(out)
 }
 
 fn is_hex_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_full_ref(name: &str) -> bool {
+    name.starts_with("refs/")
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && !name
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 /// Pure-Rust zero-subprocess lookup for remote/full ref SHAs via loose refs and `packed-refs`.
@@ -453,13 +420,20 @@ pub fn resolve_ref_sha_fast(repo: &Path, ref_name: &str) -> Option<String> {
     };
 
     for _ in 0..8 {
-        let loose_wt = git_dir.join(&full_ref);
-        let loose_common = common_dir.join(&full_ref);
-        let loose_raw = fs::read_to_string(&loose_wt).or_else(|_| fs::read_to_string(&loose_common));
+        if !is_safe_full_ref(&full_ref) {
+            return None;
+        }
+        let loose_raw = read_git_metadata(&git_dir.join(&full_ref), MAX_REF_BYTES).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound && git_dir != common_dir {
+                read_git_metadata(&common_dir.join(&full_ref), MAX_REF_BYTES)
+            } else {
+                Err(e)
+            }
+        });
         if let Ok(raw) = loose_raw {
             let trimmed = raw.trim();
             if is_hex_oid(trimmed) {
-                return Some(trimmed.to_string());
+                return Some(trimmed.to_ascii_lowercase());
             }
             if let Some(target) = trimmed.strip_prefix("ref:") {
                 let target = target.trim();
@@ -471,7 +445,12 @@ pub fn resolve_ref_sha_fast(repo: &Path, ref_name: &str) -> Option<String> {
             return None;
         }
 
-        if let Ok(packed) = fs::read_to_string(common_dir.join("packed-refs")) {
+        if loose_raw.err()?.kind() != io::ErrorKind::NotFound {
+            return None;
+        }
+        if let Ok(packed) =
+            read_git_metadata(&common_dir.join("packed-refs"), MAX_PACKED_REFS_BYTES)
+        {
             for line in packed.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
@@ -479,7 +458,7 @@ pub fn resolve_ref_sha_fast(repo: &Path, ref_name: &str) -> Option<String> {
                 }
                 if let Some((oid, name)) = trimmed.split_once(' ') {
                     if name.trim() == full_ref && is_hex_oid(oid) {
-                        return Some(oid.to_string());
+                        return Some(oid.to_ascii_lowercase());
                     }
                 }
             }
@@ -496,8 +475,7 @@ fn resolve_origin_head_fast(repo: &Path) -> Option<(String, String)> {
     let git_dir = resolve_git_dir(repo)?;
     let common_dir = resolve_common_dir(&git_dir);
 
-    let sym_raw = fs::read_to_string(git_dir.join("refs/remotes/origin/HEAD"))
-        .or_else(|_| fs::read_to_string(common_dir.join("refs/remotes/origin/HEAD")));
+    let sym_raw = read_git_metadata(&common_dir.join("refs/remotes/origin/HEAD"), MAX_REF_BYTES);
     if let Ok(raw) = sym_raw {
         let trimmed = raw.trim();
         if let Some(target) = trimmed.strip_prefix("ref:").map(str::trim) {
@@ -526,15 +504,18 @@ pub fn resolve_fast_repo_refs(repo: &Path) -> Option<FastRepoRefs> {
         return None;
     }
     let common_dir = resolve_common_dir(&git_dir);
-    let head_raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head_raw = read_git_metadata(&git_dir.join("HEAD"), MAX_REF_BYTES).ok()?;
     let head_line = head_raw.lines().next()?.trim();
 
     // Detached HEAD (e.g. pinned commit SHA): resolve against origin/HEAD without spawning git.exe
     if is_hex_oid(head_line) {
         let (upstream_ref, upstream_sha) = resolve_origin_head_fast(repo)?;
+        if head_line.len() != upstream_sha.len() {
+            return None;
+        }
         return Some(FastRepoRefs {
             branch: None,
-            head_sha: head_line.to_string(),
+            head_sha: head_line.to_ascii_lowercase(),
             upstream_ref,
             upstream_sha,
         });
@@ -544,7 +525,7 @@ pub fn resolve_fast_repo_refs(repo: &Path) -> Option<FastRepoRefs> {
     let branch = head_ref.strip_prefix("refs/heads/")?.to_string();
     let head_sha = resolve_ref_sha_fast(repo, head_ref)?;
 
-    let cfg_text = fs::read_to_string(common_dir.join("config")).ok()?;
+    let cfg_text = read_git_metadata(&common_dir.join("config"), MAX_CONFIG_BYTES).ok()?;
     let mut in_branch = false;
     let mut cur_remote: Option<String> = None;
     let mut remote_name: Option<String> = None;
@@ -556,8 +537,19 @@ pub fn resolve_fast_repo_refs(repo: &Path) -> Option<FastRepoRefs> {
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if let Some(inner) = parse_git_config_section(line) {
+        if line.ends_with('\\') || line.contains('\0') {
+            return None;
+        }
+        if line.starts_with('[') {
+            let (inner, remainder) = parse_git_config_section(line)?;
+            if !(remainder.is_empty() || remainder.starts_with(['#', ';'])) || inner.contains('\\')
+            {
+                return None;
+            }
             let (sec_name, sub_name) = split_section_header(inner);
+            if sec_name.contains('.') {
+                return None;
+            }
             if sec_name.eq_ignore_ascii_case("include")
                 || sec_name.eq_ignore_ascii_case("includeif")
             {
@@ -576,9 +568,12 @@ pub fn resolve_fast_repo_refs(repo: &Path) -> Option<FastRepoRefs> {
             if let Some((k, v)) = line.split_once('=') {
                 let key = k.trim();
                 if key.eq_ignore_ascii_case("remote") {
-                    remote_name = Some(unescape_git_config_val(v));
+                    remote_name = Some(unescape_git_config_val(v)?);
                 } else if key.eq_ignore_ascii_case("merge") {
-                    merge_ref = Some(unescape_git_config_val(v));
+                    if merge_ref.is_some() {
+                        return None;
+                    }
+                    merge_ref = Some(unescape_git_config_val(v)?);
                 }
             }
         } else if let Some(ref rem) = cur_remote {
@@ -587,7 +582,7 @@ pub fn resolve_fast_repo_refs(repo: &Path) -> Option<FastRepoRefs> {
                     remote_fetch_specs
                         .entry(rem.clone())
                         .or_default()
-                        .push(unescape_git_config_val(v));
+                        .push(unescape_git_config_val(v)?);
                 }
             }
         }
@@ -598,7 +593,8 @@ pub fn resolve_fast_repo_refs(repo: &Path) -> Option<FastRepoRefs> {
     let remote_branch = merge.strip_prefix("refs/heads/")?;
     // Allow both wildcard refspecs (`+refs/heads/*:refs/remotes/<rem>/*`) and single-branch
     // shallow-clone refspecs (`+refs/heads/<branch>:refs/remotes/<rem>/<branch>`).
-    if let Some(specs) = remote_fetch_specs.get(&remote) {
+    {
+        let specs = remote_fetch_specs.get(&remote)?;
         let wildcard = format!("refs/heads/*:refs/remotes/{remote}/*");
         let single = format!("refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
         let standard = specs.iter().all(|s| {
@@ -611,6 +607,9 @@ pub fn resolve_fast_repo_refs(repo: &Path) -> Option<FastRepoRefs> {
     }
     let upstream_ref = format!("{remote}/{remote_branch}");
     let upstream_sha = resolve_ref_sha_fast(repo, &upstream_ref)?;
+    if head_sha.len() != upstream_sha.len() {
+        return None;
+    }
 
     Some(FastRepoRefs {
         branch: Some(branch),
@@ -635,9 +634,25 @@ pub fn try_fast_uptodate_check(repo: &Path) -> Option<(String, String, String)> 
 /// Single-subprocess status probe returning HEAD SHA, branch name, upstream ref,
 /// ahead/behind counts, and tracked dirty state in ONE `git` invocation.
 pub fn status_v2_branch(repo: &Path) -> Result<RepoStatusFast> {
+    status_with_counts(repo, "--ahead-behind")
+}
+
+pub(crate) fn status_snapshot(repo: &Path) -> Result<RepoStatusFast> {
+    status_with_counts(repo, "--no-ahead-behind")
+}
+
+fn status_with_counts(repo: &Path, counts: &str) -> Result<RepoStatusFast> {
     let out = run_git_stdout(
         repo,
-        &["status", "--porcelain=v2", "--branch", "--untracked-files=no"],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+            counts,
+        ],
         true,
     )?;
     let mut st = RepoStatusFast::default();
@@ -682,8 +697,9 @@ pub fn status_v2_branch(repo: &Path) -> Result<RepoStatusFast> {
 }
 
 fn strip_single_dot_git(s: &str) -> &str {
-    if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
-        &s[..s.len() - 4]
+    let suffix = s.len().saturating_sub(4);
+    if suffix != 0 && s.as_bytes()[suffix..].eq_ignore_ascii_case(b".git") {
+        &s[..suffix]
     } else {
         s
     }
@@ -882,9 +898,15 @@ pub fn discover_repos(roots: &[PathBuf], cfg: &Config, include_all: bool) -> Vec
         .collect();
 
     let mut found: BTreeMap<PathBuf, DiscoveredRepo> = BTreeMap::new();
+    let mut seen_roots = HashSet::new();
+    #[cfg(unix)]
+    let mut seen_files = HashSet::new();
 
     for root in roots {
-        if !root.exists() {
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        if !seen_roots.insert(root.clone()) {
             continue;
         }
         let mut iter = WalkDir::new(root)
@@ -900,6 +922,11 @@ pub fn discover_repos(roots: &[PathBuf], cfg: &Config, include_all: bool) -> Vec
                 continue;
             }
             let path = entry.path();
+            #[cfg(windows)]
+            if entry.depth() > 0 && is_reparse_directory(path) {
+                iter.skip_current_dir();
+                continue;
+            }
             if entry.depth() > 0 && path.file_name().and_then(|s| s.to_str()) == Some(".git") {
                 iter.skip_current_dir();
                 continue;
@@ -919,6 +946,15 @@ pub fn discover_repos(roots: &[PathBuf], cfg: &Config, include_all: bool) -> Vec
                 });
                 if found.contains_key(&canon) {
                     continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(meta) = path.metadata() {
+                        if !seen_files.insert((meta.dev(), meta.ino())) {
+                            continue;
+                        }
+                    }
                 }
 
                 let abs_path = strip_windows_verbatim_prefix(canon.clone());
@@ -957,6 +993,14 @@ pub fn discover_repos(roots: &[PathBuf], cfg: &Config, include_all: bool) -> Vec
     let mut list: Vec<DiscoveredRepo> = found.into_values().collect();
     list.sort_by_key(|a| a.name.to_lowercase());
     list
+}
+
+#[cfg(windows)]
+fn is_reparse_directory(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 fn matches_pattern(name: &str, path: &Path, patterns: &[String]) -> bool {
@@ -1126,35 +1170,59 @@ pub fn promote_quarantine_to_dest(
         }
     }
 
-    if fs::rename(quarantine_dir, dest).is_err() {
-        let src_str = quarantine_dir
-            .to_str()
-            .ok_or_else(|| anyhow!("non-UTF-8 quarantine path"))?;
-        let out = run_git_global(
-            &[
-                "clone",
-                "--no-checkout",
-                "--no-hardlinks",
-                "--quiet",
-                "--",
-                src_str,
-                dest_str_check,
-            ],
-            true,
-        )?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(anyhow!("local promotion clone failed: {stderr}"));
-        }
-        run_git_stdout(
-            dest,
-            &["remote", "set-url", "--", "origin", remote_url],
-            true,
-        )?;
+    if dest.symlink_metadata().is_ok() {
+        return Err(anyhow!("destination {} already exists", dest.display()));
+    }
+    checkout_head(quarantine_dir)?;
+    match fs::rename(quarantine_dir, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) if is_cross_device(&e) => {}
+        Err(e) => return Err(e).context("could not publish quarantine clone"),
     }
 
-    checkout_head(dest)?;
-    Ok(())
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage = tempfile::tempdir_in(parent)?;
+    let stage_repo = stage.path().join("repo");
+    let src_str = quarantine_dir
+        .to_str()
+        .context("non-UTF-8 quarantine path")?;
+    let stage_str = stage_repo.to_str().context("non-UTF-8 staging path")?;
+    let out = run_git_global(
+        &[
+            "clone",
+            "--no-checkout",
+            "--no-hardlinks",
+            "--quiet",
+            "--",
+            src_str,
+            stage_str,
+        ],
+        true,
+    )?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "local promotion clone failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    run_git_stdout(
+        &stage_repo,
+        &["remote", "set-url", "--", "origin", remote_url],
+        true,
+    )?;
+    checkout_head(&stage_repo)?;
+    if dest.symlink_metadata().is_ok() {
+        return Err(anyhow!("destination {} already exists", dest.display()));
+    }
+    fs::rename(&stage_repo, dest).context("could not publish staged clone")
+}
+
+fn is_cross_device(error: &io::Error) -> bool {
+    // ERROR_NOT_SAME_DEVICE on Windows and EXDEV on Linux/macOS.
+    error.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
 }
 
 pub fn checkout_head(repo: &Path) -> Result<()> {
@@ -1163,7 +1231,15 @@ pub fn checkout_head(repo: &Path) -> Result<()> {
 }
 
 pub fn ls_tree_head(repo: &Path) -> Result<Vec<TreeEntry>> {
-    let out = run_git(repo, &["ls-tree", "-r", "-l", "--full-tree", "-z", "HEAD"], true)?;
+    ls_tree(repo, "HEAD")
+}
+
+pub(crate) fn ls_tree(repo: &Path, rev: &str) -> Result<Vec<TreeEntry>> {
+    let out = run_git(
+        repo,
+        &["ls-tree", "-r", "-l", "--full-tree", "-z", rev],
+        true,
+    )?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(anyhow!("git ls-tree failed: {stderr}"));
@@ -1187,7 +1263,11 @@ pub fn ls_tree_head(repo: &Path) -> Result<Vec<TreeEntry>> {
         if (obj_type != "blob" && obj_type != "commit") || oid.is_empty() {
             continue;
         }
-        let size = size_str.parse::<u64>().unwrap_or(0);
+        let size = if obj_type == "commit" {
+            0
+        } else {
+            size_str.parse::<u64>().unwrap_or(UNKNOWN_BLOB_SIZE)
+        };
         entries.push(TreeEntry {
             mode: mode.to_string(),
             oid: oid.to_string(),
@@ -1248,19 +1328,20 @@ where
         return Ok(());
     }
 
-    let valid_indices: Vec<usize> = reqs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (s, _, _))| {
-            if s.is_empty() || s.contains(['\n', '\r']) {
-                None
-            } else {
-                Some(i)
-            }
-        })
-        .collect();
-
-    if valid_indices.is_empty() {
+    let mut requests = Vec::new();
+    let mut indices = Vec::new();
+    for (idx, (spec, _, _)) in reqs.iter().enumerate() {
+        if spec.is_empty() || spec.contains(['\n', '\r', '\0']) {
+            continue;
+        }
+        if spec.len() >= MAX_GIT_STDOUT - requests.len() {
+            return Err(anyhow!("git cat-file request budget exceeded"));
+        }
+        requests.extend_from_slice(spec.as_bytes());
+        requests.push(b'\n');
+        indices.push(idx);
+    }
+    if indices.is_empty() {
         return Ok(());
     }
 
@@ -1270,95 +1351,105 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let mut child = cmd
-        .spawn()
+    let mut process = TimedChild::spawn(&mut cmd, GIT_TIMEOUT)
         .with_context(|| format!("failed to spawn git cat-file --batch in {}", repo.display()))?;
-
-    let child_stdin = child
+    let mut stdin = process
+        .child
         .stdin
         .take()
-        .ok_or_else(|| anyhow!("failed to open cat-file stdin"))?;
-    let child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("failed to open cat-file stdout"))?;
+        .context("missing cat-file stdin")?;
+    let mut reader = process.stdout()?;
+    std::thread::Builder::new().spawn(move || {
+        // A failed request write is reported as a missing response below.
+        let _ = stdin.write_all(&requests);
+    })?;
 
-    let read_res: Result<()> = std::thread::scope(|s| {
-        let valid_ref = &valid_indices;
-        s.spawn(move || {
-            let mut writer = BufWriter::with_capacity(64 * 1024, child_stdin);
-            for &idx in valid_ref {
-                if writer.write_all(reqs[idx].0.as_bytes()).is_err() {
-                    break;
-                }
-                if writer.write_all(b"\n").is_err() {
-                    break;
-                }
-            }
-            let _ = writer.flush();
-        });
-
-        let mut reader = BufReader::with_capacity(256 * 1024, child_stdout);
-        let mut header = String::with_capacity(128);
-        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-        let mut lf = [0u8; 1];
-
-        for &orig_idx in &valid_indices {
-            header.clear();
-            let n = reader.read_line(&mut header)?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = header.trim_end_matches(['\r', '\n']);
-            if trimmed.ends_with(" missing")
-                || trimmed.ends_with(" ambiguous")
-                || trimmed.ends_with(" excluded")
-            {
-                continue;
-            }
-
-            let mut parts = trimmed.split_whitespace();
-            let oid = parts.next().unwrap_or("");
-            let otype = parts.next().unwrap_or("");
-            let Some(size_str) = parts.next() else {
-                continue;
-            };
-            let Ok(size) = size_str.parse::<u64>() else {
-                continue;
-            };
-
-            let (_, max_bytes, prefix_only) = reqs[orig_idx];
-            if size <= max_bytes as u64 {
-                let sz = size as usize;
-                buf.resize(sz, 0);
-                if sz > 0 {
-                    reader.read_exact(&mut buf)?;
-                }
-                let _ = reader.read_exact(&mut lf);
-                on_obj(orig_idx, oid, otype, &buf);
-            } else if prefix_only && max_bytes > 0 {
-                buf.resize(max_bytes, 0);
-                reader.read_exact(&mut buf)?;
-                let remaining = size.saturating_sub(max_bytes as u64).saturating_add(1);
-                drain_exact(&mut reader, remaining)?;
-                on_obj(orig_idx, oid, otype, &buf);
-            } else {
-                drain_exact(&mut reader, size.saturating_add(1))?;
-            }
-        }
-        Ok(())
-    });
-
-    let _ = child.wait();
-    read_res
+    read_batch_objects(&mut reader, reqs, indices, &mut on_obj)?;
+    drop(reader);
+    let status = process.finish()?;
+    if !status.success() {
+        return Err(anyhow!(
+            "git cat-file --batch failed (code {:?})",
+            status.code()
+        ));
+    }
+    Ok(())
 }
 
-#[inline]
-fn drain_exact<R: BufRead>(reader: &mut R, mut remaining: u64) -> io::Result<()> {
+fn read_batch_objects(
+    reader: &mut impl BufRead,
+    reqs: &[(&str, usize, bool)],
+    indices: Vec<usize>,
+    on_obj: &mut impl FnMut(usize, &str, &str, &[u8]),
+) -> Result<()> {
+    let mut header = String::with_capacity(128);
+    let mut buf = Vec::new();
+    let mut lf = [0u8; 1];
+    let mut remaining_read = 256 * 1024 * 1024u64;
+    let mut remaining_delivered = 32 * 1024 * 1024usize;
+    for idx in indices {
+        let (spec, max_bytes, prefix_only) = reqs[idx];
+        header.clear();
+        // On a missing object Git echoes the request, so include its length in the cap.
+        reader
+            .take(spec.len() as u64 + 128)
+            .read_line(&mut header)?;
+        let line = header
+            .strip_suffix('\n')
+            .context("incomplete git cat-file header")?;
+        if [" missing", " ambiguous", " excluded"]
+            .iter()
+            .any(|suffix| line.strip_suffix(suffix) == Some(spec))
+        {
+            if is_hex_oid(spec) {
+                return Err(anyhow!("git cat-file could not read requested object {spec}"));
+            }
+            continue;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        let oid = parts
+            .next()
+            .filter(|oid| is_hex_oid(oid))
+            .context("invalid cat-file OID")?;
+        let kind = parts.next().context("missing cat-file object type")?;
+        let size: u64 = parts
+            .next()
+            .context("missing cat-file object size")?
+            .parse()?;
+        if parts.next().is_some() {
+            return Err(anyhow!("unexpected git cat-file header fields"));
+        }
+        let deliver = size <= max_bytes as u64 || (prefix_only && max_bytes > 0);
+        let count = if deliver {
+            size.min(max_bytes as u64) as usize
+        } else {
+            0
+        };
+        remaining_read = remaining_read
+            .checked_sub(size)
+            .context("git cat-file read budget exceeded")?;
+        remaining_delivered = remaining_delivered
+            .checked_sub(count)
+            .context("git cat-file delivery budget exceeded")?;
+        buf.resize(count, 0);
+        reader.read_exact(&mut buf)?;
+        drain_exact(reader, size - count as u64)?;
+        reader.read_exact(&mut lf)?;
+        if lf != *b"\n" {
+            return Err(anyhow!("invalid git cat-file object terminator"));
+        }
+        if deliver {
+            on_obj(idx, oid, kind, &buf);
+        }
+    }
+    Ok(())
+}
+
+fn drain_exact(reader: &mut impl BufRead, mut remaining: u64) -> io::Result<()> {
     while remaining > 0 {
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
-            break;
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
         let take = (buf.len() as u64).min(remaining) as usize;
         reader.consume(take);
@@ -1442,7 +1533,11 @@ pub fn current_branch(repo: &Path) -> Option<String> {
 }
 
 pub fn rev_parse(repo: &Path, rev: &str) -> Result<String> {
-    let s = run_git_stdout(repo, &["rev-parse", "--verify", rev], true)?;
+    let s = run_git_stdout(
+        repo,
+        &["rev-parse", "--verify", "--end-of-options", rev],
+        true,
+    )?;
     Ok(s.trim().to_string())
 }
 
@@ -1455,18 +1550,15 @@ pub fn head_commit_info(repo: &Path) -> Option<CommitInfo> {
 pub fn resolve_upstream(repo: &Path, branch: Option<&str>) -> Result<(String, String)> {
     // Skip guaranteed-failing `@{u}` subprocess when in detached HEAD state.
     if branch.is_some() {
-        if let Ok(sym) = run_git_stdout(
-            repo,
-            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-            true,
-        ) {
+        if let Ok(sym) = run_git_stdout(repo, &["rev-parse", "--symbolic-full-name", "@{u}"], true)
+        {
             let name = sym.trim().to_string();
             if !name.is_empty() {
                 if let Some(sha) = resolve_ref_sha_fast(repo, &name) {
-                    return Ok((name, sha));
+                    return Ok((short_upstream_name(&name).to_string(), sha));
                 }
                 if let Ok(sha) = rev_parse(repo, &name) {
-                    return Ok((name, sha));
+                    return Ok((short_upstream_name(&name).to_string(), sha));
                 }
             }
         }
@@ -1517,6 +1609,12 @@ pub fn resolve_upstream(repo: &Path, branch: Option<&str>) -> Result<(String, St
     ))
 }
 
+fn short_upstream_name(name: &str) -> &str {
+    name.strip_prefix("refs/remotes/")
+        .or_else(|| name.strip_prefix("refs/heads/"))
+        .unwrap_or(name)
+}
+
 pub fn check_ancestry(repo: &Path, head: &str, upstream: &str) -> Result<(Ancestry, usize, usize)> {
     if head == upstream {
         return Ok((Ancestry::UpToDate, 0, 0));
@@ -1535,23 +1633,33 @@ pub fn check_ancestry(repo: &Path, head: &str, upstream: &str) -> Result<(Ancest
         true,
     )?;
     let mut parts = counts.split_whitespace();
-    let ahead = parts
-        .next()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
-    let behind = parts
-        .next()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+    let ahead: usize = parts.next().context("missing Git ahead count")?.parse()?;
+    let behind: usize = parts.next().context("missing Git behind count")?.parse()?;
+    if parts.next().is_some() {
+        return Err(anyhow!("unexpected Git ancestry output"));
+    }
 
     Ok((ancestry_from_counts(ahead, behind), ahead, behind))
 }
 
+fn tracked_dirty(repo: &Path) -> Result<bool> {
+    Ok(!run_git_stdout(
+        repo,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ],
+        true,
+    )?
+    .trim()
+    .is_empty())
+}
+
 pub fn is_dirty(repo: &Path) -> bool {
-    match run_git(repo, &["status", "--porcelain", "--untracked-files=no"], true) {
-        Ok(out) if out.status.success() => !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        _ => false,
-    }
+    tracked_dirty(repo).unwrap_or(true)
 }
 
 pub fn incoming_commits(repo: &Path, head: &str, upstream: &str) -> Result<Vec<CommitInfo>> {
@@ -1721,7 +1829,11 @@ pub fn changed_files(repo: &Path, head: &str, upstream: &str) -> Result<Vec<Chan
     let range = format!("{head}..{upstream}");
     // `--raw -z` gives exact file modes (`120000` symlink, `160000` gitlink submodule) and
     // NUL-delimited filenames so spaces/tabs/non-ASCII paths never break parsing.
-    let out = run_git(repo, &["diff", "--raw", "--no-renames", "-z", &range], true)?;
+    let out = run_git(
+        repo,
+        &["diff", "--raw", "--no-abbrev", "--no-renames", "-z", &range],
+        true,
+    )?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(anyhow!("git diff --raw failed: {stderr}"));
@@ -1807,6 +1919,7 @@ where
         "-U0",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-renames",
         "--diff-filter=AMCR",
         &range,
@@ -1846,10 +1959,12 @@ where
     let range = format!("{head}..{upstream}");
     let mut cmd = hardened_git_cmd(Some(repo), true);
     cmd.args([
+        "--literal-pathspecs",
         "diff",
         "-U0",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-renames",
         "--diff-filter=AMCR",
         &range,
@@ -1865,40 +1980,56 @@ fn stream_diff_cmd<F>(
     mut cmd: Command,
     repo: &Path,
     max_diff_bytes: usize,
-    mut completed_files: Option<&mut HashSet<String>>,
-    mut on_line: F,
+    completed_files: Option<&mut HashSet<String>>,
+    on_line: F,
 ) -> Result<bool>
 where
     F: FnMut(&str, usize, &str),
 {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-
-    let mut child = cmd
-        .spawn()
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut process = TimedChild::spawn(&mut cmd, GIT_TIMEOUT)
         .with_context(|| format!("failed to spawn git diff in {}", repo.display()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("failed to open git diff stdout"))?;
+    let mut reader = process.stdout()?;
+    let truncated = read_diff(&mut reader, max_diff_bytes, completed_files, on_line)?;
+    drop(reader);
+    if !truncated {
+        let status = process.finish()?;
+        if !status.success() {
+            return Err(anyhow!("git diff failed (code {:?})", status.code()));
+        }
+    }
+    Ok(truncated)
+}
 
-    let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+fn read_diff<F>(
+    reader: &mut impl BufRead,
+    max_diff_bytes: usize,
+    mut completed_files: Option<&mut HashSet<String>>,
+    mut on_line: F,
+) -> io::Result<bool>
+where
+    F: FnMut(&str, usize, &str),
+{
     let mut raw_buf: Vec<u8> = Vec::with_capacity(512);
-    let mut bytes_read: usize = 0;
-    let mut truncated = false;
+    let mut remaining = max_diff_bytes;
     let mut cur_file = String::new();
     let mut cur_line: usize = 0;
+    let mut in_hunk = false;
 
     loop {
         raw_buf.clear();
-        let n = reader.read_until(b'\n', &mut raw_buf)?;
+        let n = reader
+            .take((remaining as u64).saturating_add(1))
+            .read_until(b'\n', &mut raw_buf)?;
         if n == 0 {
             break;
         }
-        bytes_read = bytes_read.saturating_add(n);
-        if bytes_read > max_diff_bytes {
-            truncated = true;
-            break;
+        if n > remaining {
+            return Ok(true);
         }
+        remaining -= n;
 
         // Strip trailing \r\n without allocating
         let mut end = raw_buf.len();
@@ -1916,25 +2047,22 @@ where
         // binary metadata lines WITHOUT paying UTF-8 validation!
         let slice = &raw_buf[..end];
         match slice[0] {
-            b'+' => {
-                if slice.starts_with(b"+++ ") {
-                    if let Some(ref mut done) = completed_files {
-                        if !cur_file.is_empty() {
-                            done.insert(cur_file.clone());
-                        }
+            b'd' if slice.starts_with(b"diff --git ") => {
+                if let Some(ref mut done) = completed_files {
+                    if !cur_file.is_empty() {
+                        done.insert(cur_file.clone());
                     }
-                    if let Some(rest) = slice.strip_prefix(b"+++ b/") {
-                        cur_file.clear();
-                        match std::str::from_utf8(rest) {
-                            Ok(s) => cur_file.push_str(s),
-                            Err(_) => cur_file.push_str(&String::from_utf8_lossy(rest)),
-                        }
-                        cur_line = 0;
-                    } else if slice.starts_with(b"+++ /dev/null") {
-                        cur_file.clear();
-                    }
-                    continue;
                 }
+                cur_file.clear();
+                cur_line = 0;
+                in_hunk = false;
+            }
+            b'+' if !in_hunk && slice.starts_with(b"+++ ") => {
+                if let Some(path) = diff_new_path(&slice[4..]) {
+                    cur_file = path;
+                }
+            }
+            b'+' if in_hunk => {
                 if cur_file.is_empty() {
                     continue;
                 }
@@ -1949,6 +2077,7 @@ where
                 cur_line = cur_line.saturating_add(1);
             }
             b'@' if slice.starts_with(b"@@ ") => {
+                in_hunk = true;
                 if let Some(plus_idx) = slice.iter().position(|&b| b == b'+') {
                     let mut val = 0usize;
                     let mut any_digit = false;
@@ -1963,30 +2092,56 @@ where
                     cur_line = if any_digit { val } else { 1 };
                 }
             }
+            b' ' if in_hunk => cur_line = cur_line.saturating_add(1),
             _ => {}
         }
     }
 
-    if !truncated {
-        if let Some(done) = completed_files {
-            if !cur_file.is_empty() {
-                done.insert(cur_file);
+    if let Some(done) = completed_files {
+        if !cur_file.is_empty() {
+            done.insert(cur_file);
+        }
+    }
+    Ok(false)
+}
+
+// Git C-quotes paths containing tabs, backslashes, and other special bytes.
+fn diff_new_path(path: &[u8]) -> Option<String> {
+    if let Some(plain) = path.strip_prefix(b"b/") {
+        return Some(
+            String::from_utf8_lossy(plain.strip_suffix(b"\t").unwrap_or(plain)).into_owned(),
+        );
+    }
+    let quoted = path.strip_prefix(b"\"b/")?.strip_suffix(b"\"")?;
+    let mut decoded = Vec::with_capacity(quoted.len());
+    let mut iter = quoted.iter().copied();
+    while let Some(b) = iter.next() {
+        if b != b'\\' {
+            decoded.push(b);
+            continue;
+        }
+        decoded.push(match iter.next()? {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'"' => b'"',
+            b'\\' => b'\\',
+            first @ b'0'..=b'3' => {
+                let b = iter.next()?;
+                let c = iter.next()?;
+                if !(b'0'..=b'7').contains(&b) || !(b'0'..=b'7').contains(&c) {
+                    return None;
+                }
+                (first - b'0') * 64 + (b - b'0') * 8 + (c - b'0')
             }
-        }
+            _ => return None,
+        });
     }
-
-    drop(reader);
-    if truncated {
-        let _ = child.kill();
-        let _ = child.wait();
-    } else {
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(anyhow!("git diff failed (code {:?})", status.code()));
-        }
-    }
-
-    Ok(truncated)
+    Some(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 pub fn added_diff_lines(repo: &Path, head: &str, upstream: &str) -> Result<(Vec<AddedLine>, bool)> {
@@ -2009,20 +2164,40 @@ pub fn raw_diff_for_files(
     max_chars: usize,
 ) -> Result<String> {
     let range = format!("{head}..{upstream}");
-    let mut args: Vec<&str> = vec!["diff", "-U3", "--no-color", "--no-ext-diff", &range, "--"];
-    for f in files {
-        args.push(f.as_str());
+    let mut cmd = hardened_git_cmd(Some(repo), true);
+    cmd.args([
+        "--literal-pathspecs",
+        "diff",
+        "-U3",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        &range,
+        "--",
+    ])
+    .args(files)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let mut process = TimedChild::spawn(&mut cmd, GIT_TIMEOUT)?;
+    let mut bytes = Vec::new();
+    process
+        .stdout()?
+        .take((max_chars as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > max_chars;
+    if !truncated && !process.finish()?.success() {
+        return Err(anyhow!("git diff failed"));
     }
-    let out = run_git_stdout(repo, &args, true)?;
+    let out = String::from_utf8_lossy(&bytes);
     if out.len() <= max_chars {
-        Ok(out)
-    } else {
-        let mut end = max_chars;
-        while end > 0 && !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        Ok(format!("{}\n... [truncated to {} bytes]", &out[..end], end))
+        return Ok(out.into_owned());
     }
+    let mut end = max_chars;
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(format!("{}\n... [truncated to {} bytes]", &out[..end], end))
 }
 
 pub fn git_show_bytes(repo: &Path, rev: &str, file_path: &str) -> Result<Vec<u8>> {
@@ -2038,7 +2213,7 @@ pub fn safe_ff_merge(repo: &Path, target_ref_or_sha: &str) -> Result<()> {
     if target_ref_or_sha.trim().is_empty() || target_ref_or_sha.trim().starts_with('-') {
         return Err(anyhow!("refusing invalid merge target `{target_ref_or_sha}`"));
     }
-    if is_dirty(repo) {
+    if tracked_dirty(repo)? {
         return Err(anyhow!("working tree is dirty; refusing to pull"));
     }
     run_git_stdout(repo, &["merge", "--ff-only", target_ref_or_sha], true)?;
@@ -2055,7 +2230,7 @@ pub fn safe_reset_hard(
         return Err(anyhow!("refusing invalid reset SHA `{target_sha}`"));
     }
     if !force {
-        if is_dirty(repo) {
+        if tracked_dirty(repo)? {
             return Err(anyhow!(
                 "working tree is dirty; pass --force to undo anyway"
             ));
@@ -2078,6 +2253,159 @@ pub fn safe_reset_hard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_budget_bounds_reads_before_a_newline() {
+        let header = b"diff --git a/test.txt b/test.txt\n+++ b/test.txt\n@@ -0,0 +1 @@\n+";
+        let padding = io::repeat(b' ').take(512 * 1024 * 1024);
+        let mut reader = io::BufReader::with_capacity(4096, header.as_slice().chain(padding));
+        let budget = 32 * 1024;
+        let mut done = HashSet::new();
+        assert!(read_diff(&mut reader, budget, Some(&mut done), |_, _, _| {
+            panic!("a partial line must never reach the callback")
+        })
+        .unwrap());
+        assert!(512 * 1024 * 1024 - reader.get_ref().get_ref().1.limit() <= budget as u64 + 4096);
+        assert!(done.is_empty());
+    }
+
+    #[test]
+    fn diff_retains_quoted_paths_and_plus_prefixed_content_at_exact_budget() {
+        let diff = b"diff --git a/a b/a\n+++ \"b/f\\t\\303\\251\"\n@@ -0,0 +5,2 @@\n+++ literal data\n+last line\n";
+        let mut found = Vec::new();
+        let mut done = HashSet::new();
+        assert!(!read_diff(
+            &mut diff.as_slice(),
+            diff.len(),
+            Some(&mut done),
+            |file, line, text| {
+                found.push((file.to_owned(), line, text.to_owned()));
+            }
+        )
+        .unwrap());
+        assert_eq!(
+            found,
+            vec![
+                ("f\té".into(), 5, "++ literal data".into()),
+                ("f\té".into(), 6, "last line".into())
+            ]
+        );
+        assert_eq!(done, HashSet::from(["f\té".into()]));
+    }
+
+    #[test]
+    fn cat_file_requires_complete_framing_and_bounds_the_header() {
+        let oid = "a".repeat(40);
+        let reqs = [("one", 2, true), ("two", 2, false), ("three", 2, false)];
+        let batch = format!("{oid} blob 4\n1234\n{oid} blob 3\nxyz\nthree missing\n");
+        let mut seen = Vec::new();
+        read_batch_objects(
+            &mut batch.as_bytes(),
+            &reqs,
+            vec![0, 1, 2],
+            &mut |idx, _, _, data| {
+                seen.push((idx, data.to_vec()));
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![(0, b"12".to_vec())]);
+        for bad in [format!("{oid} blob 4\n123"), format!("{oid} blob 4\n1234!")] {
+            assert!(
+                read_batch_objects(&mut bad.as_bytes(), &reqs, vec![0], &mut |_, _, _, _| {
+                    panic!("incomplete object reached the callback")
+                })
+                .is_err()
+            );
+        }
+        let header = vec![b'x'; 2048];
+        let mut input = header.as_slice();
+        assert!(read_batch_objects(&mut input, &reqs, vec![0], &mut |_, _, _, _| {}).is_err());
+        assert_eq!(header.len() - input.len(), "one".len() + 128);
+    }
+
+    #[test]
+    fn fast_refs_support_relative_gitdirs_and_sha256_and_defer_complex_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let worktree = tmp.path().join("private");
+        let common = tmp.path().join("shared");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&worktree).unwrap();
+        fs::create_dir_all(common.join("refs/remotes/origin")).unwrap();
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::write(repo.join(".git"), "gitdir: ../private\n").unwrap();
+        fs::write(worktree.join("commondir"), "../shared\n").unwrap();
+        let oid = "AB".repeat(32);
+        fs::write(worktree.join("HEAD"), &oid).unwrap();
+        fs::write(common.join("refs/remotes/origin/main"), &oid).unwrap();
+        let detached = resolve_fast_repo_refs(&repo).unwrap();
+        assert_eq!(detached.branch, None);
+        assert_eq!(detached.upstream_ref, "origin/main");
+        assert_eq!(detached.upstream_sha, oid.to_ascii_lowercase());
+        assert_eq!(detached.head_sha, detached.upstream_sha);
+
+        fs::write(worktree.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(common.join("refs/heads/main"), &oid).unwrap();
+        let config = "[remote \"origin\"]\nfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\nremote = \"origin\"\nmerge = \"refs/heads/main\"\n";
+        fs::write(common.join("config"), config).unwrap();
+        assert_eq!(
+            resolve_fast_repo_refs(&repo).unwrap().branch.as_deref(),
+            Some("main")
+        );
+        let multi = config.replace("refs/heads/main", "refs/heads/\\\nmain");
+        fs::write(common.join("config"), multi).unwrap();
+        assert!(resolve_fast_repo_refs(&repo).is_none());
+    }
+
+    #[test]
+    fn remote_suffix_handles_multibyte_names() {
+        assert_eq!(
+            parse_remote_url("https://example.test/team/项目名")
+                .repo
+                .as_deref(),
+            Some("项目名")
+        );
+        assert_eq!(
+            parse_remote_url("https://example.test/team/проект.GIT")
+                .repo
+                .as_deref(),
+            Some("проект")
+        );
+    }
+
+    #[test]
+    fn quoted_config_whitespace_stays_significant() {
+        assert_eq!(
+            unescape_git_config_val(r#"  " path " # comment"#).as_deref(),
+            Some(" path ")
+        );
+        assert_eq!(
+            unescape_git_config_val(r#"foo\t "bar""#).as_deref(),
+            Some("foo\t bar")
+        );
+        assert_eq!(unescape_git_config_val(r#""unterminated"#), None);
+    }
+
+    #[test]
+    fn discovery_handles_overlapping_roots_and_nested_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let repo = outer.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git_stdout(&repo, &["init"], true).unwrap();
+        let loop_path = outer.join("cycle");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outer, &loop_path).unwrap();
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(&outer, &loop_path);
+        let roots = [outer, repo.clone(), repo.join("..").join("repo")];
+        let found = discover_repos(&roots, &Config::default(), true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].path.canonicalize().unwrap(),
+            repo.canonicalize().unwrap()
+        );
+    }
 
     #[test]
     fn parses_raw_commits_signed_and_unsigned() {

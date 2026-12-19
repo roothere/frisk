@@ -13,6 +13,32 @@ use std::path::{Path, PathBuf};
 
 const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
 
+fn discard_rpc_line(reader: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if let Some(newline) = chunk.iter().position(|&b| b == b'\n') {
+            reader.consume(newline + 1);
+            return Ok(());
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn discards_oversized_rpc_tail_and_preserves_next_message() {
+    let tail = io::repeat(b' ').take((MAX_RPC_LINE_BYTES * 4) as u64);
+    let mut reader = io::BufReader::new(tail.chain(b"\n{}\n".as_slice()));
+    discard_rpc_line(&mut reader).unwrap();
+    let mut next = String::new();
+    reader.read_line(&mut next).unwrap();
+    assert_eq!(next, "{}\n");
+}
+
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2025-11-25",
     "2025-06-18",
@@ -40,11 +66,6 @@ pub fn run_stdio_server(cfg: &Config) -> Result<()> {
             break;
         }
         if buf.len() > MAX_RPC_LINE_BYTES {
-            // Drain remainder of oversized line
-            if !buf.ends_with(b"\n") {
-                let mut sink = Vec::new();
-                let _ = reader.read_until(b'\n', &mut sink);
-            }
             let err = json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -55,6 +76,9 @@ pub fn run_stdio_server(cfg: &Config) -> Result<()> {
             });
             writeln!(out, "{err}")?;
             out.flush()?;
+            if !buf.ends_with(b"\n") {
+                discard_rpc_line(&mut reader)?;
+            }
             continue;
         }
         let line = String::from_utf8_lossy(&buf);
@@ -934,30 +958,19 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                     }));
                     continue;
                 }
-                // Merge the exact audited `after` SHA (not mutable `up_ref`) to eliminate TOCTOU!
-                match git::safe_ff_merge(Path::new(&r.path), after) {
+                let entry = LedgerEntry {
+                    timestamp: Utc::now(),
+                    action: LedgerAction::Pull,
+                    repo_name: r.name.clone(),
+                    repo_path: r.path.clone(),
+                    branch: r.branch.clone(),
+                    upstream_ref: Some(up_ref.clone()),
+                    before_sha: before.clone(),
+                    after_sha: after.clone(),
+                    risk: format!("{:?}", r.risk).to_lowercase(),
+                };
+                match ledger::apply_pull(&entry) {
                     Ok(()) => {
-                        if let Err(e) = ledger::append_entry(&LedgerEntry {
-                            timestamp: Utc::now(),
-                            action: LedgerAction::Pull,
-                            repo_name: r.name.clone(),
-                            repo_path: r.path.clone(),
-                            branch: r.branch.clone(),
-                            upstream_ref: Some(up_ref.clone()),
-                            before_sha: before.clone(),
-                            after_sha: after.clone(),
-                            risk: format!("{:?}", r.risk).to_lowercase(),
-                        }) {
-                            any_failed = true;
-                            results.push(json!({
-                                "repo": safe_name,
-                                "status": "pulled_ledger_error",
-                                "before_sha": before,
-                                "after_sha": after,
-                                "error": scanner::sanitize_for_agent(&e.to_string(), 200)
-                            }));
-                            continue;
-                        }
                         results.push(json!({
                             "repo": safe_name,
                             "status": "pulled",
@@ -985,38 +998,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
 
         "frisk_undo" => {
             let repo = opt_nonempty_str(args, "repo")?;
-            let entries = ledger::read_entries()?;
-            let target = ledger::find_undo_candidate(&entries, repo)
-                .ok_or_else(|| anyhow::anyhow!("no eligible pull entry found in ledger to undo"))?;
-            if let Some(ref expected_branch) = target.branch {
-                if let Some(cur_branch) = git::current_branch(Path::new(&target.repo_path)) {
-                    if &cur_branch != expected_branch {
-                        return Err(DispatchErr::Execution(anyhow::anyhow!(
-                            "branch mismatch on `{}`: currently on `{}`, pull was recorded on `{}`",
-                            target.repo_name,
-                            cur_branch,
-                            expected_branch
-                        )));
-                    }
-                }
-            }
-            git::safe_reset_hard(
-                Path::new(&target.repo_path),
-                &target.before_sha,
-                Some(&target.after_sha),
-                false,
-            )?;
-            ledger::append_entry(&LedgerEntry {
-                timestamp: Utc::now(),
-                action: LedgerAction::Undo,
-                repo_name: target.repo_name.clone(),
-                repo_path: target.repo_path.clone(),
-                branch: target.branch.clone(),
-                upstream_ref: target.upstream_ref.clone(),
-                before_sha: target.after_sha.clone(),
-                after_sha: target.before_sha.clone(),
-                risk: "undo".into(),
-            })?;
+            let target = ledger::apply_undo(repo, false)?;
             Ok((
                 json!({
                     "undone": scanner::sanitize_for_agent(&target.repo_name, 120),

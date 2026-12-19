@@ -127,14 +127,95 @@ fn test_clean_old_commit_is_green_and_pull_undo_cycle() {
     assert_eq!(reports[0]["risk"], "green");
     assert!(!fx.local_clone.join("hello.txt").exists());
 
-    let pull = fx.frisk(&["pull", "--green"]);
-    assert!(pull.status.success());
-    assert_eq!(git_ok(&fx.local_clone, &["rev-parse", "HEAD"], &[]), after_sha);
+    let (a, b) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| fx.frisk(&["pull", "--green"]));
+        (fx.frisk(&["pull", "--green"]), other.join().unwrap())
+    });
+    assert!(a.status.success() || b.status.success());
+    let entries = frisk::ledger::read_entries_from(&fx.data_dir.join("history.jsonl")).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].before_sha, before_sha);
+    assert_eq!(entries[0].after_sha, after_sha);
+    assert_eq!(
+        git_ok(&fx.local_clone, &["rev-parse", "HEAD"], &[]),
+        after_sha
+    );
 
     let undo = fx.frisk(&["undo", "--last"]);
     assert!(undo.status.success());
     assert_eq!(git_ok(&fx.local_clone, &["rev-parse", "HEAD"], &[]), before_sha);
     assert!(!fx.local_clone.join("hello.txt").exists());
+}
+
+#[test]
+fn range_scan_distinguishes_ahead_diverged_and_detached_heads() {
+    use frisk::scanner::{self, RiskLevel, ScanOptions};
+
+    let fx = RepoFixture::new("ancestry");
+    let repo = &fx.local_clone;
+    let saved = git_ok(repo, &["rev-parse", "HEAD"], &[]);
+    let opts = ScanOptions {
+        fetch: false,
+        cooldown_hours: 0,
+        run_external: false,
+    };
+    let discovered =
+        git::discover_repos(&[fx.root.clone(), repo.clone()], &Config::default(), true);
+    assert_eq!(discovered.len(), 1);
+    let target = &discovered[0];
+    git_ok(
+        repo,
+        &["commit", "--allow-empty", "-m", "local commit"],
+        &[],
+    );
+    let ahead = scanner::scan_repo(target, &opts);
+    assert_eq!(ahead.ancestry, Some(git::Ancestry::AheadOnly));
+    assert_eq!(
+        (ahead.ahead, ahead.behind, ahead.risk),
+        (1, 0, RiskLevel::UpToDate)
+    );
+
+    git_ok(repo, &["switch", "--detach", &saved], &[]);
+    git_ok(
+        repo,
+        &["commit", "--allow-empty", "-m", "upstream commit"],
+        &[],
+    );
+    let upstream = git_ok(repo, &["rev-parse", "HEAD"], &[]);
+    git_ok(
+        repo,
+        &["update-ref", "refs/remotes/origin/main", &upstream],
+        &[],
+    );
+    git_ok(repo, &["switch", "main"], &[]);
+    git_ok(repo, &["config", "core.hooksPath", "unused-hooks"], &[]);
+    let diverged = scanner::scan_repo(target, &opts);
+    assert_eq!(diverged.ancestry, Some(git::Ancestry::Diverged));
+    assert_eq!((diverged.ahead, diverged.behind), (1, 1));
+    assert_eq!(diverged.upstream_sha.as_deref(), Some(upstream.as_str()));
+
+    git_ok(repo, &["switch", "--detach", &saved], &[]);
+    git_ok(
+        repo,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+        &[],
+    );
+    let detached = scanner::scan_repo(target, &opts);
+    assert_eq!(detached.branch, None);
+    assert_eq!(detached.ancestry, Some(git::Ancestry::FastForward));
+    assert_eq!(detached.upstream_sha.as_deref(), Some(upstream.as_str()));
+
+    git_ok(
+        repo,
+        &["-c", "protocol.file.allow=always", "submodule", "add",
+            fx.bare.to_str().unwrap(), "local-submodule"],
+        &[],
+    );
+    git_ok(repo, &["commit", "-m", "track submodule"], &[]);
+    let submodule = repo.join("local-submodule");
+    git_ok(&submodule, &["commit", "--allow-empty", "-m", "advance submodule"], &[]);
+    git_ok(repo, &["config", "submodule.local-submodule.ignore", "all"], &[]);
+    assert!(git::status_v2_branch(repo).unwrap().dirty);
 }
 
 #[test]

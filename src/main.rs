@@ -741,21 +741,19 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
                     continue;
                 }
 
-                // Merge the exact audited `after_sha` (never mutable `up_ref`) to eliminate TOCTOU!
-                match git::safe_ff_merge(Path::new(&r.path), after_sha) {
+                let entry = LedgerEntry {
+                    timestamp: Utc::now(),
+                    action: LedgerAction::Pull,
+                    repo_name: r.name.clone(),
+                    repo_path: r.path.clone(),
+                    branch: r.branch.clone(),
+                    upstream_ref: Some(up_ref.clone()),
+                    before_sha: before_sha.clone(),
+                    after_sha: after_sha.clone(),
+                    risk: format!("{:?}", r.risk).to_lowercase(),
+                };
+                match ledger::apply_pull(&entry) {
                     Ok(()) => {
-                        let entry = LedgerEntry {
-                            timestamp: Utc::now(),
-                            action: LedgerAction::Pull,
-                            repo_name: r.name.clone(),
-                            repo_path: r.path.clone(),
-                            branch: r.branch.clone(),
-                            upstream_ref: Some(up_ref.clone()),
-                            before_sha: before_sha.clone(),
-                            after_sha: after_sha.clone(),
-                            risk: format!("{:?}", r.risk).to_lowercase(),
-                        };
-                        ledger::append_entry(&entry)?;
                         println!(
                             "{} {} ({} -> {}, {} commits)",
                             "PULLED".green().bold(),
@@ -805,45 +803,7 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
                     return Err(anyhow!("repository name must not be empty"));
                 }
             }
-            let entries = ledger::read_entries()?;
-            let target =
-                ledger::find_undo_candidate(&entries, if last { None } else { repo.as_deref() })
-                    .ok_or_else(|| anyhow!("no eligible pull entry found in ledger to undo"))?;
-
-            if !force {
-                if let Some(ref expected_branch) = target.branch {
-                    if let Some(cur_branch) = git::current_branch(Path::new(&target.repo_path)) {
-                        if &cur_branch != expected_branch {
-                            return Err(anyhow!(
-                                "branch mismatch on `{}`: currently on `{}`, pull was on `{}` (pass --force to override)",
-                                target.repo_name,
-                                cur_branch,
-                                expected_branch
-                            ));
-                        }
-                    }
-                }
-            }
-
-            git::safe_reset_hard(
-                Path::new(&target.repo_path),
-                &target.before_sha,
-                Some(&target.after_sha),
-                force,
-            )?;
-
-            let undo_entry = LedgerEntry {
-                timestamp: Utc::now(),
-                action: LedgerAction::Undo,
-                repo_name: target.repo_name.clone(),
-                repo_path: target.repo_path.clone(),
-                branch: target.branch.clone(),
-                upstream_ref: target.upstream_ref.clone(),
-                before_sha: target.after_sha.clone(),
-                after_sha: target.before_sha.clone(),
-                risk: "undo".into(),
-            };
-            ledger::append_entry(&undo_entry)?;
+            let target = ledger::apply_undo(if last { None } else { repo.as_deref() }, force)?;
 
             println!(
                 "{} {} rolled back {} -> {}",
@@ -1090,17 +1050,16 @@ fn run_parallel_scans(
     }
 
     let threads = jobs.clamp(1, 32).min(repos.len());
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .expect("failed to build rayon thread pool");
-
-    let mut reports: Vec<RepoReport> = pool.install(|| {
-        repos
-            .par_iter()
-            .map(|r| scanner::scan_repo(r, opts))
-            .collect()
-    });
+    let mut reports: Vec<RepoReport> =
+        match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+            Ok(pool) => pool.install(|| {
+                repos
+                    .par_iter()
+                    .map(|r| scanner::scan_repo(r, opts))
+                    .collect()
+            }),
+            Err(_) => repos.iter().map(|r| scanner::scan_repo(r, opts)).collect(),
+        };
 
     reports.sort_by(|a, b| {
         let rank = |lvl: RiskLevel| match lvl {

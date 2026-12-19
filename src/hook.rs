@@ -955,17 +955,12 @@ fn find_dangerous_git_env_in_tokens(tokens: &[String]) -> Option<String> {
             continue;
         }
         // PowerShell `$env:GIT_SSH_COMMAND=...` or `$env:GIT_SSH_COMMAND = ...`
-        if let Some(rest) = tok
-            .strip_prefix("$env:")
-            .or_else(|| tok.strip_prefix("$ENV:"))
-            .or_else(|| {
-                if tok.len() > 5 && tok[..5].eq_ignore_ascii_case("$env:") {
-                    Some(&tok[5..])
-                } else {
-                    None
-                }
-            })
+        if tok
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"$env:"))
         {
+            let rest = &tok[5..];
             let var_name = rest.split('=').next().unwrap_or(rest).trim();
             if is_dangerous_git_env_name(var_name) {
                 return Some(format!("dangerous Git env override `{tok}`"));
@@ -974,7 +969,11 @@ fn find_dangerous_git_env_in_tokens(tokens: &[String]) -> Option<String> {
         // PowerShell `Set-Item Env:GIT_SSH_COMMAND ...` / `Set-Item -Path Env:\GIT_...`
         if tok.eq_ignore_ascii_case("Set-Item") || tok.eq_ignore_ascii_case("si") {
             for arg in &tokens[i + 1..] {
-                if arg.len() > 4 && arg[..4].eq_ignore_ascii_case("env:") {
+                if arg
+                    .as_bytes()
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"env:"))
+                {
                     let var_name = arg[4..].trim_start_matches(['\\', '/']);
                     if is_dangerous_git_env_name(var_name) {
                         return Some(format!("dangerous Git env override `{arg}`"));
@@ -2190,6 +2189,18 @@ fn install_agent_hooks_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_unicode_shell_tokens_without_splitting_utf8() {
+        assert_eq!(
+            find_dangerous_git_env_in_tokens(&["🦀日本語".into(), "echo".into()]),
+            None
+        );
+        assert_eq!(
+            find_dangerous_git_env_in_tokens(&["Set-Item".into(), "a🦀日本語".into()]),
+            None
+        );
+    }
 
     #[test]
     fn parses_chained_git_clone_gh_clone_and_pull() {
