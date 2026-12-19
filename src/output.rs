@@ -1,8 +1,174 @@
 use crate::clone_audit::CloneAuditReport;
-use crate::git::{DiscoveredRepo, RepoDisposition};
+use crate::config::{DoctorReport, Policy};
+use crate::git::{ChangedFile, DiscoveredRepo, RepoDisposition};
 use crate::ledger::{LedgerAction, LedgerEntry};
-use crate::scanner::{self, RepoReport, RiskLevel, Severity};
+use crate::scanner::{self, Finding, RepoReport, RiskLevel, Severity};
 use owo_colors::OwoColorize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
+pub fn print_doctor(report: &DoctorReport) {
+    println!("frisk {} readiness", report.version);
+    for check in &report.checks {
+        println!("  {:<12} {}", check.name, check.status);
+        if let Some(details) = check.details.as_object() {
+            for (key, value) in details.iter().filter(|(_, value)| !value.is_null()) {
+                println!("    {key}: {value}");
+            }
+        }
+        if let Some(hint) = check.hint {
+            println!("    {hint}");
+        }
+    }
+}
+
+pub fn clone_sarif(report: &CloneAuditReport, policy: &Policy) -> Value {
+    let mut sarif = Sarif::default();
+    sarif.add_findings(&report.findings, &[], Some(""), policy);
+    sarif.finish()
+}
+
+pub fn repos_sarif(reports: &[RepoReport], policy: &Policy) -> Value {
+    let mut sarif = Sarif::default();
+    let checkout = std::env::current_dir().and_then(std::fs::canonicalize).ok();
+    for report in reports {
+        let relative = checkout
+            .as_deref()
+            .and_then(|checkout| Path::new(&report.path).strip_prefix(checkout).ok());
+        let prefix = relative
+            .and_then(Path::to_str)
+            .or_else(|| (reports.len() == 1).then_some(""));
+        sarif.add_findings(&report.findings, &report.changed_files, prefix, policy);
+        if report.risk == RiskLevel::Error {
+            sarif.errors.push(json!({
+                "level": "error",
+                "message": {"text": format!("frisk could not complete the scan of {}", scanner::sanitize_for_agent(&report.name, 120))}
+            }));
+        }
+    }
+    sarif.finish()
+}
+
+#[derive(Default)]
+struct Sarif {
+    rules: BTreeMap<String, Value>,
+    results: Vec<Value>,
+    errors: Vec<Value>,
+    suppressed: Vec<Value>,
+}
+
+impl Sarif {
+    fn add_findings(
+        &mut self,
+        findings: &[Finding],
+        changed: &[ChangedFile],
+        prefix: Option<&str>,
+        policy: &Policy,
+    ) {
+        for finding in findings {
+            let level = match finding.severity {
+                Severity::Red => "error",
+                Severity::Yellow => "warning",
+                Severity::Info => "note",
+            };
+            let mut id = scanner::sanitize_for_agent(&finding.code, 160);
+            if id.is_empty() {
+                id = "FRISK_FINDING".into();
+            }
+            let title = scanner::sanitize_for_agent(&finding.title, 300);
+            self.rules.entry(id.clone()).or_insert_with(|| json!({
+                "id": id, "shortDescription": {"text": id}, "helpUri": "https://github.com/roothere/frisk"
+            }));
+            let mut result = json!({
+                "ruleId": id, "level": level, "message": {"text": if title.is_empty() { &id } else { &title }}
+            });
+            let file = finding
+                .file
+                .as_deref()
+                .map(|file| sarif_file(file, changed));
+            if let Some(uri) = prefix
+                .zip(file)
+                .and_then(|(prefix, file)| artifact_uri(prefix, file))
+            {
+                let mut physical = json!({"artifactLocation": {"uri": uri}});
+                if let Some(line) = finding.line.filter(|&line| line > 0) {
+                    physical["region"] = json!({"startLine": line});
+                }
+                result["locations"] = json!([{"physicalLocation": physical}]);
+            }
+            if let Some(justification) = policy.suppression(finding) {
+                result["suppressions"] = json!([{
+                    "kind": "external", "status": "accepted", "justification": justification
+                }]);
+                self.suppressed.push(result);
+            } else {
+                self.results.push(result);
+            }
+        }
+    }
+
+    fn finish(self) -> Value {
+        let mut log = json!({
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {
+                    "name": "frisk", "semanticVersion": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/roothere/frisk",
+                    "rules": self.rules.into_values().collect::<Vec<_>>(),
+                }},
+                "results": self.results,
+                "invocations": [{"executionSuccessful": self.errors.is_empty(), "toolExecutionNotifications": self.errors}]
+            }]
+        });
+        // GitHub processes every result; keep reporting exceptions in the SARIF property bag.
+        if !self.suppressed.is_empty() {
+            log["runs"][0]["properties"] = json!({"friskPolicySuppressions": self.suppressed});
+        }
+        log
+    }
+}
+
+fn sarif_file<'a>(file: &'a str, changed: &[ChangedFile]) -> &'a str {
+    // Git appends a tab to some patch headers. Confirm it against the raw, NUL-delimited paths.
+    file.strip_suffix('\t')
+        .filter(|&path| {
+            changed.iter().any(|entry| entry.path == path)
+                && !changed.iter().any(|entry| entry.path == file)
+        })
+        .unwrap_or(file)
+}
+
+fn artifact_uri(prefix: &str, file: &str) -> Option<String> {
+    #[cfg(windows)]
+    let prefix = &prefix.replace('\\', "/");
+    // Drop ambiguous or unsafe paths instead of attributing an alert to a different file.
+    let path = if prefix.is_empty() {
+        file.to_owned()
+    } else {
+        format!("{prefix}/{file}")
+    };
+    if path.len() > 4096
+        || path != scanner::sanitize_for_agent(&path, 4096)
+        || path.contains('\\')
+        || file.as_bytes().get(1) == Some(&b':')
+        || file.split('/').any(|part| matches!(part, "" | "." | ".."))
+        || prefix.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    let mut uri = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    Some(uri)
+}
 
 pub fn print_scan_table(repos: &[DiscoveredRepo]) {
     let tracked = repos
@@ -325,7 +491,11 @@ pub fn print_inspect(report: &RepoReport, diff_excerpt: Option<&str>) {
     }
 
     if !report.commits.is_empty() {
-        println!("\n{} ({}):", "Incoming commits".bold(), report.commits.len());
+        println!(
+            "\n{} ({}):",
+            "Incoming commits".bold(),
+            report.commits.len()
+        );
         for c in report.commits.iter().take(15) {
             println!(
                 "  {}  {:<22}  {}",
@@ -340,7 +510,11 @@ pub fn print_inspect(report: &RepoReport, diff_excerpt: Option<&str>) {
     }
 
     if !report.changed_files.is_empty() {
-        println!("\n{} ({}):", "Changed files".bold(), report.changed_files.len());
+        println!(
+            "\n{} ({}):",
+            "Changed files".bold(),
+            report.changed_files.len()
+        );
         for cf in report.changed_files.iter().take(25) {
             println!(
                 "  {}  {}",
@@ -425,5 +599,58 @@ fn truncate(s: &str, max_chars: usize) -> String {
     } else {
         let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{cut}…")
+    }
+}
+
+#[cfg(test)]
+mod sarif_tests {
+    use super::*;
+
+    #[test]
+    fn artifact_paths_are_encoded_or_omitted() {
+        assert_eq!(
+            artifact_uri("tools", "src/a #é.rs").as_deref(),
+            Some("tools/src/a%20%23%C3%A9.rs")
+        );
+        for path in [
+            "/abs",
+            "//host",
+            "C:/abs",
+            "../escape",
+            "src/../escape",
+            "src/a\u{202e}.rs",
+            "src/a\u{1b}[0m.rs",
+        ] {
+            assert_eq!(artifact_uri("", path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn sarif_deduplicates_rules_and_sanitizes_messages() {
+        let finding = Finding {
+            layer: "test".into(),
+            code: "RULE\u{1b}[31m".into(),
+            severity: Severity::Red,
+            title: "Title\n\u{202e} ok".into(),
+            detail: "detail not exported".into(),
+            file: Some("src/plain.rs".into()),
+            line: Some(0),
+            snippet: Some("snippet not exported".into()),
+        };
+        let mut sarif = Sarif::default();
+        sarif.add_findings(
+            &[finding.clone(), finding],
+            &[],
+            Some(""),
+            &Policy::default(),
+        );
+        let log = sarif.finish();
+        let run = &log["runs"][0];
+        assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 1);
+        let result = &run["results"][0];
+        assert_eq!(result["ruleId"], "RULE");
+        assert_eq!(result["message"]["text"], "Title?? ok");
+        assert!(result["locations"][0]["physicalLocation"]["region"].is_null());
+        assert!(!log.to_string().contains("not exported"));
     }
 }

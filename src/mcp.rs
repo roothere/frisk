@@ -249,7 +249,7 @@ pub fn handle_rpc(id: Value, method: &str, params: Value, cfg: &Config) -> Value
                         "content": [
                             {
                                 "type": "text",
-                                "text": format!("error: {e}")
+                                "text": format!("error: {}", scanner::sanitize_for_agent(&e.to_string(), 800))
                             }
                         ],
                         "isError": true
@@ -651,6 +651,16 @@ fn opt_nonempty_str_vec(
     }
 }
 
+fn recommended_action(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::UpToDate => "No update available.",
+        RiskLevel::Green => "Proceed using the guarded frisk operation if needed.",
+        RiskLevel::Yellow => "Review the findings before approving checkout or pull.",
+        RiskLevel::Red => "Keep checkout or pull blocked. Review the findings with the user.",
+        RiskLevel::Error => "Resolve the scan error and rerun before proceeding.",
+    }
+}
+
 fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<(Value, bool), DispatchErr> {
     match name {
         "frisk_audit_repo" => {
@@ -670,11 +680,12 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                     cooldown_hours: cfg.cooldown_hours,
                 },
             )?;
-            let out = if full {
+            let mut out = if full {
                 serde_json::to_value(sanitize_clone_report(&report))?
             } else {
                 compact_clone_report(&report)
             };
+            out["recommended_action"] = json!(recommended_action(report.risk));
             // Audit succeeded; RED is a data verdict inside `risk`, NOT a tool execution error.
             Ok((out, false))
         }
@@ -715,7 +726,8 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 json!({
                     "cloned": cloned,
                     "dest": scanner::sanitize_for_agent(dest, 240),
-                    "report": rep_val
+                    "report": rep_val,
+                    "recommended_action": if cloned { "Checkout completed." } else { recommended_action(report.risk) }
                 }),
                 !cloned,
             ))
@@ -760,13 +772,18 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 .collect();
 
             if full {
-                let sanitized: Vec<RepoReport> =
-                    reports.iter().map(sanitize_repo_report).collect();
-                return Ok((serde_json::to_value(&sanitized)?, false));
+                let mut sanitized = Vec::with_capacity(reports.len());
+                for report in &reports {
+                    let mut entry = serde_json::to_value(sanitize_repo_report(report))?;
+                    entry["recommended_action"] = json!(recommended_action(report.risk));
+                    sanitized.push(entry);
+                }
+                return Ok((json!(sanitized), false));
             }
             let red = reports.iter().filter(|r| r.risk == RiskLevel::Red).count();
             let yellow = reports.iter().filter(|r| r.risk == RiskLevel::Yellow).count();
             let green = reports.iter().filter(|r| r.risk == RiskLevel::Green).count();
+            let errors = reports.iter().filter(|r| r.risk == RiskLevel::Error).count();
             let up_to_date = reports.iter().filter(|r| r.risk == RiskLevel::UpToDate).count();
             let compact: Vec<Value> = reports.iter().map(compact_repo_report).collect();
             Ok((
@@ -776,7 +793,13 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                         "red": red,
                         "yellow": yellow,
                         "green": green,
-                        "up_to_date": up_to_date
+                        "up_to_date": up_to_date,
+                        "errors": errors
+                    },
+                    "recommended_action": if reports.is_empty() {
+                        "Verify that the workspace roots contain tracked repositories."
+                    } else {
+                        recommended_action(reports.iter().map(|r| r.risk).max().unwrap_or(RiskLevel::UpToDate))
                     },
                     "repos": compact
                 }),
@@ -863,7 +886,8 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
             Ok((
                 json!({
                     "report": rep_val,
-                    "sanitized_diff": diff_excerpt
+                    "sanitized_diff": diff_excerpt,
+                    "recommended_action": recommended_action(report.risk)
                 }),
                 false,
             ))
@@ -916,7 +940,8 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                     results.push(json!({
                         "repo": safe_name,
                         "status": if r.dirty { "skipped_dirty" } else { "blocked" },
-                        "risk": r.risk
+                        "risk": r.risk,
+                        "recommended_action": if r.dirty { "Review the working tree changes before pulling." } else { recommended_action(r.risk) }
                     }));
                     continue;
                 }
@@ -980,7 +1005,10 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                     }
                 }
             }
-            Ok((json!({ "results": results }), any_failed))
+            Ok((json!({
+                "results": results,
+                "recommended_action": "Review the per-repository pull outcomes."
+            }), any_failed))
         }
 
         "frisk_undo" => {
@@ -1021,7 +1049,8 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
                 json!({
                     "undone": scanner::sanitize_for_agent(&target.repo_name, 120),
                     "rolled_back_from": target.after_sha,
-                    "restored_sha": target.before_sha
+                    "restored_sha": target.before_sha,
+                    "recommended_action": "Rollback completed. Review the restored revision before updating again."
                 }),
                 false,
             ))

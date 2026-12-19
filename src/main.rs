@@ -83,6 +83,15 @@ enum Commands {
     },
     /// Start the built-in zero-dependency stdio MCP server for AI coding agents
     Mcp,
+    /// Diagnose Git, local configuration, optional scanners, and installed agent hooks
+    Doctor {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Probe GitHub API rate limits and OSV reachability
+        #[arg(long)]
+        online: bool,
+    },
     /// Quarantine-audit a remote Git repo via `--no-checkout` and clone ONLY if clean
     Clone {
         /// Remote Git URL or GitHub owner/repo shorthand
@@ -107,6 +116,9 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Output a SARIF 2.1.0 report for code scanning
+        #[arg(long, requires = "audit_only", conflicts_with = "json")]
+        sarif: bool,
     },
     /// Initialize ~/.config/frisk/config.toml and auto-detect your GitHub owner handle
     Init {
@@ -140,6 +152,9 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Output a SARIF 2.1.0 report for code scanning
+        #[arg(long, conflicts_with = "json")]
+        sarif: bool,
         /// Filter to specific repo names
         repos: Vec<String>,
     },
@@ -162,6 +177,9 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Output a SARIF 2.1.0 report for code scanning
+        #[arg(long, conflicts_with_all = ["json", "diff"])]
+        sarif: bool,
     },
     /// Ask a BYO OpenAI-compatible LLM to explain flagged findings/hunks for one repository
     Explain {
@@ -291,6 +309,19 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
 
     // Commands that must work even if an existing `config.toml` is malformed or absent
     match &cli.command {
+        Commands::Doctor { json, online } => {
+            let report = config::doctor(cli.config.as_deref(), &cli.roots, *online);
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                output::print_doctor(&report);
+            }
+            return Ok(if report.ready {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
+        }
         Commands::InstallHooks {
             claude,
             gemini,
@@ -379,6 +410,7 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
     }
 
     match cli.command {
+        Commands::Doctor { .. } => unreachable!(),
         Commands::InstallHooks { .. } | Commands::Demo { .. } | Commands::Init { .. } => {
             unreachable!()
         }
@@ -430,6 +462,7 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             no_github_meta,
             external,
             json,
+            sarif,
         } => {
             let url_trim = url.trim();
             if url_trim.is_empty() || url_trim.starts_with('-') {
@@ -445,7 +478,9 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
 
             if audit_only {
                 let report = clone_audit::audit_url(url_trim, &opts)?;
-                if json {
+                if sarif {
+                    print_sarif(output::clone_sarif(&report, &cfg.policy))?;
+                } else if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
                     output::print_clone_audit(&report);
@@ -535,6 +570,7 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             jobs,
             external,
             json,
+            sarif,
             repos: filter,
         } => {
             validate_repo_filters(&filter)?;
@@ -548,7 +584,9 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
                         roots
                     ));
                 }
-                if json {
+                if sarif {
+                    print_sarif(output::repos_sarif(&[], &cfg.policy))?;
+                } else if json {
                     println!("[]");
                 } else {
                     println!(
@@ -568,7 +606,9 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             let reports = run_parallel_scans(&tracked, &opts, jobs.unwrap_or(cfg.jobs));
             let elapsed_ms = start.elapsed().as_millis();
 
-            if json {
+            if sarif {
+                print_sarif(output::repos_sarif(&reports, &cfg.policy))?;
+            } else if json {
                 println!("{}", serde_json::to_string_pretty(&reports)?);
             } else {
                 output::print_check_table(&reports, elapsed_ms);
@@ -595,6 +635,7 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             diff,
             external,
             json,
+            sarif,
         } => {
             let roots = resolve_roots(&cfg)?;
             let target = find_single_repo(&roots, &cfg, cli.all, &repo)?;
@@ -605,7 +646,9 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             };
             let report = scanner::scan_repo(&target, &opts);
 
-            if json {
+            if sarif {
+                print_sarif(output::repos_sarif(std::slice::from_ref(&report), &cfg.policy))?;
+            } else if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 let diff_text = if diff {
@@ -866,6 +909,11 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn print_sarif(report: serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 fn risk_exit_code(risk: RiskLevel) -> ExitCode {
