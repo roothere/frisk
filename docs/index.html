@@ -6,6 +6,7 @@
   <title>frisk — Pre-Clone Git Quarantine, Shell Hooks &amp; MCP Security Gate for AI Agents</title>
   <meta name="description" content="frisk is a single-binary ~5.5 MB Rust security gate that scans untrusted GitHub repos in --no-checkout quarantine before AI coding agents clone or pull them. Supports 7 harnesses and MCP 2025-11-25.">
   <link rel="canonical" href="https://roothere.github.io/frisk/">
+  <link rel="alternate" type="text/markdown" href="https://roothere.github.io/frisk/llms.txt">
   <link rel="icon" type="image/svg+xml" href="https://roothere.github.io/frisk/assets/icon.svg">
   <meta property="og:type" content="website">
   <meta property="og:title" content="frisk — Pre-Clone Git Quarantine &amp; MCP Security Gate for AI Coding Agents">
@@ -238,15 +239,35 @@ frisk doctor</code></pre>
       </table>
     </div>
 
+    <h2>Empirical Study: Auditing 50 Top Public MCP &amp; Claude Code Repositories</h2>
+    <p>In December 2026, we ran <code>frisk v0.3.0</code> (<code>frisk clone --audit-only --json --no-github-meta</code>) with 6 concurrent workers across 50 top-starred public <code>topic:mcp-server</code> and <code>topic:claude-code</code> GitHub repositories. All 50 remote repositories completed with zero errors in <strong>26.25 seconds wall time</strong> (median <strong>2.85 s</strong> per remote repo, min 1.75 s, P90 4.88 s, including shallow <code>--no-checkout</code> clone, native OSV.dev queries, and <code>zizmor</code> workflow analysis).</p>
+    <p>Our empirical scan returned <strong>9 GREEN (18%)</strong>, <strong>21 YELLOW (42%)</strong>, and <strong>20 RED (40%)</strong> verdicts. Importantly, <code>RED</code> flags include both genuine supply-chain exposures (such as <code>pull_request_target</code> untrusted checkouts and GitHub Actions expression injections) and legitimate developer patterns (such as bundled remote MCP configs or security-scanner scripts referencing <code>~/.ssh</code>) that warrant human review before granting an AI agent shell access:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Observed Indicator</th><th>Repos Triggered (n = 50)</th><th>Share</th><th>Security Relevance</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>AI_AGENT_CONFIG_PRESENT</code></td><td>39 / 50</td><td>78%</td><td>Bundled <code>CLAUDE.md</code>, <code>SKILL.md</code>, <code>AGENTS.md</code>, or <code>.cursorrules</code> instruction surfaces</td></tr>
+          <tr><td><code>ZIZMOR_WORKFLOW_FINDING</code> / <code>ZIZMOR_WORKFLOW_RISK</code></td><td>36 / 50 (15 high-risk)</td><td>72% (30%)</td><td>GitHub Actions CI/CD workflow weaknesses audited via <code>--external</code></td></tr>
+          <tr><td><code>OSV_VULNERABILITY</code></td><td>22 / 50</td><td>44%</td><td>Known transitive CVEs found in committed lockfiles via native OSV.dev batch lookup</td></tr>
+          <tr><td><code>MCP_CONFIG_EXEC_OR_REMOTE</code></td><td>12 / 50</td><td>24%</td><td>Bundled <code>.mcp.json</code> connecting agents to external servers or local commands</td></tr>
+          <tr><td><code>PIPE_TO_SHELL_DROPPER</code></td><td>5 / 50</td><td>10%</td><td>Remote <code>curl | sh</code> download patterns inside scripts or Dockerfiles</td></tr>
+          <tr><td><code>GHA_EXPRESSION_INJECTION</code> / <code>GHA_PR_TARGET_CHECKOUT</code></td><td>4 / 50 and 2 / 50</td><td>8% / 4%</td><td>Native GitHub Actions untrusted PR expression interpolation or head checkout</td></tr>
+          <tr><td><code>DEV_AUTOEXEC_HOOK</code> / <code>NPM_LIFECYCLE_SCRIPT</code></td><td>2 / 50 each</td><td>4%</td><td>Committed <code>.vscode/tasks.json</code> or npm install/prepare lifecycle hooks</td></tr>
+        </tbody>
+      </table>
+    </div>
+
     <h2>Frequently Asked Questions</h2>
     <h3>Does Microsoft Defender already catch malicious Git repositories?</h3>
-    <p>No. Endpoint antivirus focuses on compiled malware binaries after files touch disk or execute, whereas repository supply-chain attacks routinely use plain-text IDE configs (<code>.vscode/tasks.json</code>), <code>npm postinstall</code> scripts, Python test hooks (<code>conftest.py</code>), and hidden Unicode prompt injections executed by trusted developer runtimes. See <a href="vs/microsoft-defender/">frisk vs Microsoft Defender</a> for the full breakdown.</p>
+    <p>No. Microsoft Defender is an OS endpoint antivirus designed to detect known compiled malware binaries (<code>.exe</code>, <code>.dll</code>, ransomware) after files touch disk or execute. Modern developer supply-chain attacks routinely use plain-text IDE configurations (<code>.vscode/tasks.json</code>, JetBrains <code>.idea/</code>), <code>npm postinstall</code> hooks, Python startup scripts (<code>conftest.py</code>, <code>sitecustomize.py</code>), lockfile tarball substitution, and invisible Unicode prompt injections (<code>U+E0042</code>) executed by trusted runtimes like <code>node</code>, <code>python</code>, or your AI coding agent. <code>frisk</code> inspects all five layers inside a <code>--no-checkout</code> quarantine before working-tree files are written. See <a href="vs/microsoft-defender/">frisk vs Microsoft Defender</a> for the full comparison.</p>
 
     <h3>Which AI coding agents work with frisk out of the box?</h3>
-    <p><code>frisk install-hooks</code> natively configures <strong>Claude Code</strong>, <strong>Gemini CLI</strong>, <strong>Cursor</strong>, <strong>Codex CLI</strong>, <strong>Windsurf Cascade</strong>, <strong>GitHub Copilot CLI</strong>, and <strong>Kiro CLI</strong>, and <code>frisk mcp</code> works with any MCP <code>2025-11-25</code> or <code>2024-11-05</code> client. Follow the <a href="guides/claude-code-git-security/">step-by-step agent security guide</a>.</p>
+    <p><code>frisk install-hooks</code> natively configures shell pre-execution hooks for <strong>7 AI coding harnesses</strong>: <strong>Claude Code</strong> (<code>PreToolUse</code>), <strong>Gemini CLI</strong> (<code>BeforeTool</code>), <strong>Cursor</strong> (<code>beforeShellExecution</code>), <strong>Codex CLI</strong> (<code>PreToolUse</code>), <strong>Windsurf Cascade</strong> (<code>pre_run_command</code>), <strong>GitHub Copilot CLI</strong> (<code>preToolUse</code>), and <strong>Kiro CLI</strong> (<code>PreToolUse</code>). In addition, <code>frisk mcp</code> exposes 6 structured security tools over stdio MCP <code>2025-11-25</code> (compatible down to <code>2024-11-05</code>) for any MCP-enabled assistant, while normal non-git commands pass in ~10 ms. Follow the <a href="guides/claude-code-git-security/">step-by-step agent security guide</a>.</p>
 
     <h3>Can a malicious repository bypass frisk using <code>.friskignore</code> or long single-line files?</h3>
-    <p>No. <code>frisk</code> ignores repo-local configuration and ignore files completely — policy suppressions are read strictly from your local <code>config.toml</code> and can never suppress <code>RED</code> findings or incomplete-scan warnings. Diff and blob streaming enforce bounded pre-newline reads and fail-closed Git error handling to defeat OOM and truncation evasion.</p>
+    <p>No. <code>frisk</code> enforces a strict fail-closed trust boundary that completely ignores repository-local configuration and ignore files. Policy suppressions (<code>[policy]</code> with <code>allow_codes</code> and <code>ignore_paths</code>) are loaded strictly from your local <code>~/.config/frisk/config.toml</code>, can never suppress <code>RED</code> findings or incomplete-scan warnings (<code>DIFF_TRUNCATED</code>, <code>PARTIAL_SCAN_TRUNCATED</code>, <code>MISSING_BLOB_CONTENT</code>), and are logged transparently in SARIF 2.1.0 <code>friskPolicySuppressions</code>. Git diff and <code>cat-file</code> streams enforce pre-newline read caps and process deadlines to prevent single-line memory exhaustion or silent Git error bypasses.</p>
   </main>
 
   <footer>
