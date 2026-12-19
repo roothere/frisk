@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How to Stop Claude Code, Cursor, Codex &amp; Gemini CLI from Cloning Malicious GitHub Repos — frisk</title>
+  <meta name="description" content="Step-by-step guide to wiring pre-clone Git quarantine hooks and the frisk MCP 2025-11-25 server across Claude Code, Gemini CLI, Cursor, Codex CLI, Windsurf, Copilot CLI, and Kiro CLI.">
+  <link rel="canonical" href="https://roothere.github.io/frisk/guides/claude-code-git-security/">
+  <link rel="icon" type="image/svg+xml" href="https://roothere.github.io/frisk/assets/icon.svg">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Stop Claude Code, Cursor, Codex &amp; Gemini CLI from Cloning Malicious Repos">
+  <meta property="og:description" content="Configure deterministic --no-checkout Git quarantine hooks and MCP tools across 7 AI coding harnesses in under 2 minutes.">
+  <meta property="og:url" content="https://roothere.github.io/frisk/guides/claude-code-git-security/">
+  <meta property="og:image" content="https://roothere.github.io/frisk/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="../../assets/site.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "frisk", "item": "https://roothere.github.io/frisk/" },
+          { "@type": "ListItem", "position": 2, "name": "AI Agent Git Security Guide", "item": "https://roothere.github.io/frisk/guides/claude-code-git-security/" }
+        ]
+      },
+      {
+        "@type": "TechArticle",
+        "headline": "How to Stop Claude Code, Cursor, Codex and Gemini CLI from Cloning Malicious GitHub Repos",
+        "description": "Step-by-step setup of frisk shell pre-execution hooks and stdio MCP server across 7 AI coding agent harnesses.",
+        "datePublished": "2026-12-19",
+        "dateModified": "2026-12-19",
+        "author": { "@type": "Person", "name": "roothere", "url": "https://github.com/roothere" },
+        "mainEntityOfPage": "https://roothere.github.io/frisk/guides/claude-code-git-security/"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-row">
+      <a class="brand" href="../../">
+        <img src="../../assets/icon.svg" alt="" width="28" height="28">
+        <span>frisk</span>
+        <span class="ver-pill">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../">Overview</a>
+        <a href="./" aria-current="page">Agent Setup</a>
+        <a href="../../vs/dcg/">vs dcg &amp; pmg</a>
+        <a href="../../vs/microsoft-defender/">vs Defender</a>
+        <a href="../../rules/">Rules</a>
+        <a class="btn-gh" href="https://github.com/roothere/frisk">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="../../">frisk</a> / AI Agent Git Security Guide
+    </nav>
+
+    <h1>How to Stop Claude Code, Cursor, Codex &amp; Gemini CLI from Cloning Malicious GitHub Repos</h1>
+
+    <div class="lead-box">
+      To stop AI coding agents from cloning malicious repositories onto your machine, install <strong>frisk</strong> and run <code>frisk install-hooks --all-agents</code>. <code>frisk</code> registers a shell pre-execution hook across <strong>7 coding-agent harnesses</strong> that lets ordinary commands (<code>ls</code>, <code>rg</code>, <code>git status</code>, <code>cargo test</code>) pass in <strong>~10 ms</strong> while automatically intercepting <code>git clone</code>, <code>gh repo clone</code>, <code>git pull</code>, and Git-backed package installs to scan them inside a hardened <code>--no-checkout</code> quarantine first.
+    </div>
+
+    <h2>1. Install frisk (macOS, Linux, Windows)</h2>
+    <pre><code># macOS / Linux (Homebrew)
+brew install roothere/tap/frisk
+
+# Windows (Scoop)
+scoop bucket add roothere https://github.com/roothere/homebrew-tap
+scoop install roothere/frisk
+
+# Rust / Cargo
+cargo install --git https://github.com/roothere/frisk --locked</code></pre>
+
+    <h2>2. Install Pre-Execution Hooks for All 7 Supported Harnesses</h2>
+    <p>Always preview first with <code>--dry-run</code>; <code>frisk</code> refuses to overwrite malformed JSON and preserves existing hook entries:</p>
+    <pre><code># Preview exact config edits without touching files
+frisk install-hooks --all-agents --dry-run
+
+# Install hooks (add --strict to block YELLOW warnings as well as RED)
+frisk install-hooks --all-agents
+
+# Verify Git, config, optional scanners, and hook installation
+frisk doctor</code></pre>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>AI Coding Harness</th>
+            <th>CLI Flag</th>
+            <th>Config File</th>
+            <th>Hook Event</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Claude Code</strong></td><td><code>--claude</code></td><td><code>~/.claude/settings.json</code></td><td><code>PreToolUse</code> (<code>Bash|PowerShell</code>)</td></tr>
+          <tr><td><strong>Gemini CLI</strong></td><td><code>--gemini</code></td><td><code>~/.gemini/settings.json</code></td><td><code>BeforeTool</code> (<code>run_shell_command</code>)</td></tr>
+          <tr><td><strong>Cursor</strong></td><td><code>--cursor</code></td><td><code>~/.cursor/hooks.json</code></td><td><code>beforeShellExecution</code></td></tr>
+          <tr><td><strong>Codex CLI</strong></td><td><code>--codex</code></td><td><code>~/.codex/hooks.json</code></td><td><code>PreToolUse</code></td></tr>
+          <tr><td><strong>Windsurf Cascade</strong></td><td><code>--windsurf</code></td><td><code>~/.codeium/windsurf/hooks.json</code></td><td><code>pre_run_command</code></td></tr>
+          <tr><td><strong>GitHub Copilot CLI</strong></td><td><code>--copilot</code></td><td><code>~/.copilot/hooks/frisk.json</code></td><td><code>preToolUse</code></td></tr>
+          <tr><td><strong>Kiro CLI</strong></td><td><code>--kiro</code></td><td><code>~/.kiro/hooks/frisk.json</code></td><td><code>PreToolUse</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>3. Add the Built-in Stdio MCP Server (Optional)</h2>
+    <p>Beyond shell hooks, <code>frisk mcp</code> exposes 6 structured tools (<code>frisk_audit_repo</code>, <code>frisk_clone</code>, <code>frisk_check_fleet</code>, <code>frisk_inspect</code>, <code>frisk_pull_green</code>, <code>frisk_undo</code>) over stdio MCP <code>2025-11-25</code> (backward-compatible with <code>2024-11-05</code>). Completed <code>RED</code> audits return <code>isError: false</code> with <code>"risk": "red"</code> and a deterministic <code>recommended_action</code> field so agents do not retry blocked repos in a loop:</p>
+    <pre><code>{
+  "mcpServers": {
+    "frisk": {
+      "command": "frisk",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+
+    <h2>4. What Shell Evasions the Hook Blocks</h2>
+    <p>Prompt-injected agents frequently try indirect commands to bypass naive <code>git clone</code> regex checks. <code>frisk hook</code> parses POSIX, PowerShell, and CMD command chains to catch:</p>
+    <ul>
+      <li>Nested shell wrappers (<code>sudo</code>, <code>env</code>, <code>bash -xc</code>, <code>sh -c</code>, <code>pwsh -EncodedCommand</code>, <code>cmd /c</code>) and directory changes (<code>pushd</code>, <code>cd dir &amp;&amp; git pull</code>).</li>
+      <li>Dangerous inline Git flags such as <code>git -c core.sshCommand=...</code>, <code>core.fsmonitor</code>, or <code>core.hooksPath</code>.</li>
+      <li>Indirect repo acquisition: <code>gh repo clone</code>, <code>gh extension install</code>, <code>npm install owner/repo</code>, <code>pip install git+https://...</code>, <code>npx degit</code>, recursive submodule updates, and GitHub <code>/archive/</code> tarball downloads.</li>
+    </ul>
+
+    <h2>5. Daily Workflow for Local Third-Party Clones</h2>
+    <pre><code>frisk init --root ~/oss-repos   # Auto-detects your GitHub handle and skips your own repos
+frisk check                     # Parallel pre-pull audit across all tracked external repos
+frisk inspect &lt;repo&gt; --diff     # Review sanitized findings + flagged diff hunks
+frisk pull --green              # Fast-forward GREEN repos only (hooks disabled + SHA ledger)
+frisk undo --last               # Instant rollback via the locked local SHA ledger</code></pre>
+
+    <div class="cta-row">
+      <a class="btn-primary" href="../../rules/">Browse All Detection Rules</a>
+      <a class="btn-secondary" href="../../vs/dcg/">Compare with dcg &amp; pmg</a>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <div>frisk v0.3.0 · MIT License · <a href="../../">Overview</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/roothere/frisk">GitHub</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

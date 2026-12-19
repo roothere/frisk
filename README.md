@@ -15,12 +15,14 @@
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8957e5.svg)](llms.txt)
 
 <p>
+  <a href="https://roothere.github.io/frisk/">Website</a> ·
   <a href="#try-it-in-5-seconds-offline">Offline Demo</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#for-humans-cli--hooks">For Humans</a> ·
   <a href="#for-ai-agents-mcp--llmstxt">For AI Agents</a> ·
   <a href="docs/detections.md">Detections</a> ·
   <a href="#how-frisk-compares">Compare</a> ·
+  <a href="#frequently-asked-questions">FAQ</a> ·
   <a href="#install--verify">Install</a>
 </p>
 
@@ -32,10 +34,12 @@
 
 ---
 
-**`dcg`** stops AI coding agents from *destroying* your machine (`rm -rf`, `git reset --hard`).
-**`frisk`** stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git fetch`/`pull`, `npm install owner/repo`).
+# frisk — Pre-Clone Git Quarantine & MCP Security Gate for AI Coding Agents
 
-One single ~5.5 MB Rust binary using your existing `git`. **No LLM required. Not a sandbox.**
+**frisk** is a single-binary (~5.5 MB, MIT-licensed) Rust security gate that scans untrusted Git and GitHub repositories inside a `--no-checkout` quarantine before working-tree files touch your workspace. It intercepts risky `git clone`, `gh repo clone`, `git pull`, and VCS package installs across **7 AI coding harnesses** (Claude Code, Gemini CLI, Cursor, Codex CLI, Windsurf, GitHub Copilot CLI, Kiro CLI) and ships a built-in **MCP `2025-11-25`** server — passing normal shell commands in **~10 ms** and auditing local repositories in **~95 ms** with **zero LLM requirement**.
+
+- **`dcg`** stops AI coding agents from *destroying* your machine (`rm -rf`, `git reset --hard`).
+- **`frisk`** stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git fetch`/`pull`, `npm install owner/repo`).
 
 > **Trust contract:** **`GREEN` means no known indicator was found — not that a repository is guaranteed safe.** `frisk` is a fast deterministic static/heuristic gate; pair it with OS isolation, `dcg`, and `pmg`. See [SECURITY.md](SECURITY.md).
 
@@ -153,9 +157,40 @@ Full rule catalog with examples and rule codes: **[docs/detections.md](docs/dete
 
 ---
 
+## Frequently Asked Questions
+
+### Does Microsoft Defender or antivirus already stop malicious Git repositories?
+No. Endpoint antivirus targets known compiled malware binaries after files touch disk or execute. Modern developer supply-chain attacks rely on plain-text configuration files (`.vscode/tasks.json`, `package.json` `postinstall`, `.cargo/config.toml`, `conftest.py`, `.claude/` hooks) and hidden Unicode prompt injections (`SKILL.md`, `CLAUDE.md`) executed by trusted runtimes like `node`, `python`, or your AI agent — which antivirus ignores. `frisk` inspects these text, lockfile, ZIP-header, and GitHub-reputation signals inside `--no-checkout` quarantine *before* working-tree files are written.
+
+### How do I stop Claude Code, Cursor, Codex, or Gemini CLI from cloning malicious repos?
+Install `frisk` and run `frisk install-hooks --all-agents` (or target a single tool such as `--claude`, `--cursor`, `--codex`, `--gemini`, `--windsurf`, `--copilot`, or `--kiro`). `frisk` registers a shell pre-execution hook that passes normal commands (`git status`, `cargo test`, `ls`) in ~10 ms while intercepting `git clone`, `gh repo clone`, `git fetch`/`pull`, and Git-backed package installs to scan them in quarantine first.
+
+### How does `frisk` differ from `dcg`, `pmg`, and `zizmor`?
+Each covers a distinct layer of the workflow: `dcg` blocks destructive local commands (`rm -rf`, `git reset --hard`), `pmg` guards package registry installs (`npm`/`pip`/`uv`), `zizmor` performs deep static analysis on GitHub Actions workflows (and `frisk --external` invokes it automatically), and `frisk` guards untrusted Git repositories before clone or fast-forward pull.
+
+### Does a `GREEN` verdict guarantee a repository is safe?
+No. `GREEN` means none of `frisk`'s deterministic static, lockfile, archive, or GitHub-reputation indicators fired. Clean-looking custom backdoors and runtime-only payloads remain outside static analysis; pair `frisk` with OS isolation for high-risk untrusted code.
+
+---
+
 ## Install & Verify
 
-### Option 1 — Prebuilt Binary + SHA-256 Check (Recommended)
+### Option 1 — Package Managers (Recommended)
+```bash
+# macOS / Linux (Homebrew)
+brew install roothere/tap/frisk
+
+# Windows (Scoop)
+scoop bucket add roothere https://github.com/roothere/homebrew-tap
+scoop install roothere/frisk
+
+# Agent Skill & Claude Code Plugin (adds frisk skill & workflow guidance)
+npx skills add roothere/frisk
+# or inside Claude Code:
+# /plugin install frisk --marketplace roothere/frisk
+```
+
+### Option 2 — Prebuilt Binary + SHA-256 Check
 Download your platform archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/roothere/frisk/releases) (6 targets: Linux x86_64 gnu/musl, Linux aarch64, macOS Intel/Apple Silicon, Windows x86_64; every artifact ships with GitHub Artifact Attestations):
 
 ```bash
@@ -167,11 +202,9 @@ tar -xzf frisk-v0.3.0-<target>.tar.gz
 Get-FileHash frisk-v0.3.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
-### Option 2 — Build From Source (Rust 1.80+)
+### Option 3 — Build From Source (Rust 1.80+)
 ```bash
-git clone https://github.com/roothere/frisk
-cd frisk
-cargo install --path . --locked
+cargo install --git https://github.com/roothere/frisk --locked
 ```
 
 <details>

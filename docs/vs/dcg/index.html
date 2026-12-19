@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>frisk vs dcg vs pmg vs zizmor — AI Coding Agent Security Stack Comparison</title>
+  <meta name="description" content="Layer-by-layer comparison of frisk, dcg (destructive_command_guard), pmg, zizmor, and snare for securing AI coding agents like Claude Code, Cursor, Codex, and Gemini CLI.">
+  <link rel="canonical" href="https://roothere.github.io/frisk/vs/dcg/">
+  <link rel="icon" type="image/svg+xml" href="https://roothere.github.io/frisk/assets/icon.svg">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="frisk vs dcg vs pmg vs zizmor: Complete AI Coding Agent Security Stack">
+  <meta property="og:description" content="dcg prevents agents from destroying your machine; frisk prevents agents from infecting it via untrusted Git repos; pmg guards package registries.">
+  <meta property="og:url" content="https://roothere.github.io/frisk/vs/dcg/">
+  <meta property="og:image" content="https://roothere.github.io/frisk/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="../../assets/site.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "frisk", "item": "https://roothere.github.io/frisk/" },
+          { "@type": "ListItem", "position": 2, "name": "frisk vs dcg, pmg & zizmor", "item": "https://roothere.github.io/frisk/vs/dcg/" }
+        ]
+      },
+      {
+        "@type": "TechArticle",
+        "headline": "frisk vs dcg vs pmg vs zizmor: Complete AI Coding Agent Security Stack",
+        "description": "How frisk, dcg, pmg, zizmor, and snare cover complementary threat surfaces when running autonomous AI coding agents.",
+        "datePublished": "2026-12-19",
+        "dateModified": "2026-12-19",
+        "author": { "@type": "Person", "name": "roothere", "url": "https://github.com/roothere" },
+        "mainEntityOfPage": "https://roothere.github.io/frisk/vs/dcg/"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-row">
+      <a class="brand" href="../../">
+        <img src="../../assets/icon.svg" alt="" width="28" height="28">
+        <span>frisk</span>
+        <span class="ver-pill">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../">Overview</a>
+        <a href="../../guides/claude-code-git-security/">Agent Setup</a>
+        <a href="./" aria-current="page">vs dcg &amp; pmg</a>
+        <a href="../microsoft-defender/">vs Defender</a>
+        <a href="../../rules/">Rules</a>
+        <a class="btn-gh" href="https://github.com/roothere/frisk">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="../../">frisk</a> / frisk vs dcg, pmg &amp; zizmor
+    </nav>
+
+    <h1>frisk vs dcg vs pmg vs zizmor: AI Coding Agent Security Stack</h1>
+
+    <div class="lead-box">
+      <strong>frisk</strong> and <strong>dcg</strong> (<code>destructive_command_guard</code>) solve opposite halves of AI coding-agent safety and are meant to run together. <code>dcg</code> stops agents from <em>destroying</em> local work (<code>rm -rf</code>, <code>git reset --hard</code>, <code>DROP TABLE</code>), while <code>frisk</code> stops agents from <em>infecting</em> your machine by quarantining untrusted Git repositories before <code>git clone</code> or <code>git pull</code> writes working-tree files to disk. Add <code>pmg</code> for registry package installs (<code>npm</code>/<code>pip</code>/<code>uv</code>) and <code>zizmor</code> for deep GitHub Actions workflow analysis.
+    </div>
+
+    <h2>Side-by-Side Comparison Matrix</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Capability</th>
+            <th>frisk (v0.3.0)</th>
+            <th>dcg</th>
+            <th>pmg</th>
+            <th>zizmor</th>
+            <th>snare / gitshield</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Primary threat</strong></td>
+            <td>Malicious Git repos, IDE/agent hooks, lockfile &amp; ZIP supply-chain lures</td>
+            <td>Destructive local commands (<code>rm -rf</code>, force push, DB drops)</td>
+            <td>Malicious packages from npm / PyPI / uv registries</td>
+            <td>Vulnerable GitHub Actions CI/CD workflows</td>
+            <td>Repo-borne droppers in cloned projects</td>
+          </tr>
+          <tr>
+            <td><strong><code>--no-checkout</code> Git quarantine</strong></td>
+            <td><span class="badge badge-green">Yes</span></td>
+            <td>No</td>
+            <td>No</td>
+            <td>No</td>
+            <td>Partial / post-clone</td>
+          </tr>
+          <tr>
+            <td><strong>AI agent shell hooks</strong></td>
+            <td><span class="badge badge-green">7 harnesses</span></td>
+            <td><span class="badge badge-green">Yes</span></td>
+            <td>CLI wrapper</td>
+            <td>No</td>
+            <td>No</td>
+          </tr>
+          <tr>
+            <td><strong>Built-in MCP server</strong></td>
+            <td><span class="badge badge-green">MCP 2025-11-25</span></td>
+            <td>No</td>
+            <td>No</td>
+            <td>No</td>
+            <td>No</td>
+          </tr>
+          <tr>
+            <td><strong>Pre-pull fleet audit + SHA undo</strong></td>
+            <td><span class="badge badge-green">Yes</span></td>
+            <td>No</td>
+            <td>No</td>
+            <td>No</td>
+            <td>No</td>
+          </tr>
+          <tr>
+            <td><strong>SARIF 2.1.0 output</strong></td>
+            <td><span class="badge badge-green">Yes</span></td>
+            <td>No</td>
+            <td>No</td>
+            <td><span class="badge badge-green">Yes</span></td>
+            <td>Varies</td>
+          </tr>
+          <tr>
+            <td><strong>Run together?</strong></td>
+            <td>Core Git gate</td>
+            <td><span class="badge badge-blue">Complementary</span></td>
+            <td><span class="badge badge-blue">Complementary</span></td>
+            <td><span class="badge badge-blue">Auto-invoked via --external</span></td>
+            <td>Overlapping dropper layer</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Recommended Layered Setup for AI Coding Agents</h2>
+    <ol>
+      <li><strong>Inbound Git gate (<code>frisk</code>):</strong> Wire <code>frisk install-hooks --all-agents</code> so every third-party <code>git clone</code>, <code>gh repo clone</code>, and <code>git pull</code> passes 5-layer quarantine before files touch your disk.</li>
+      <li><strong>Destructive command gate (<code>dcg</code>):</strong> Keep <code>dcg</code> active alongside <code>frisk</code> so an agent cannot accidentally wipe uncommitted work or run destructive Git/SQL commands.</li>
+      <li><strong>Package registry gate (<code>pmg</code>):</strong> Wrap untrusted <code>npm</code>, <code>pnpm</code>, <code>pip</code>, and <code>uv</code> installs with <code>pmg</code> to catch typosquatted and malicious registry packages after clone.</li>
+      <li><strong>CI workflow &amp; vulnerability scanners (<code>zizmor</code> + <code>osv-scanner</code>):</strong> Install them on <code>PATH</code> and enable <code>external_scanners = true</code> in <code>frisk</code> so they run automatically in parallel during quarantine audits.</li>
+      <li><strong>Runtime isolation:</strong> For high-risk untrusted code execution, combine these static gates with a container, devcontainer, or sandbox VM.</li>
+    </ol>
+
+    <div class="cta-row">
+      <a class="btn-primary" href="../../guides/claude-code-git-security/">Configure 7 Harnesses Now</a>
+      <a class="btn-secondary" href="../microsoft-defender/">Read: frisk vs Microsoft Defender</a>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <div>frisk v0.3.0 · MIT License · <a href="../../">Overview</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/roothere/frisk">GitHub</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://code.claude.com/schemas/marketplace.json",
+  "name": "frisk-marketplace",
+  "description": "Official plugin marketplace for frisk — pre-clone Git quarantine and supply-chain security for AI coding agents.",
+  "owner": {
+    "name": "roothere",
+    "url": "https://github.com/roothere"
+  },
+  "plugins": [
+    {
+      "name": "frisk",
+      "source": "./",
+      "description": "Quarantine-audit untrusted Git repositories before cloning or pulling via --no-checkout scanning, shell hooks, and MCP.",
+      "category": "Security",
+      "tags": [
+        "security",
+        "git",
+        "supply-chain",
+        "quarantine",
+        "mcp"
+      ]
+    }
+  ]
+}

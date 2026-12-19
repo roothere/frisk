@@ -330,7 +330,7 @@
 
     <text x="342" y="128" class="t-mono" font-size="60" font-weight="800" letter-spacing="-2.2" fill="#1F2328">frisk</text>
     <rect x="536" y="92" width="72" height="24" rx="12" fill="#FBEFFF" stroke="#8250DF" stroke-width="1.2"/>
-    <text x="572" y="108" text-anchor="middle" class="t-mono" font-size="11.5" font-weight="700" fill="#8250DF">v0.2.0</text>
+    <text x="572" y="108" text-anchor="middle" class="t-mono" font-size="11.5" font-weight="700" fill="#8250DF">v0.3.0</text>
     <text x="345" y="152" class="t-mono" font-size="11.5" font-weight="700" letter-spacing="1.7" fill="#59636E">PRE-CLONE GIT QUARANTINE</text>
 
     <text x="480" y="196" text-anchor="middle" class="t-sans" font-size="15.5" font-weight="600" fill="#32383F">Pat down every GitHub repo before your AI agent touches it.</text>

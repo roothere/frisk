@@ -1,0 +1,11 @@
+{
+  "name": "frisk",
+  "version": "0.3.0",
+  "description": "Pre-clone Git quarantine and supply-chain security MCP server for AI coding agents.",
+  "mcpServers": {
+    "frisk": {
+      "command": "frisk",
+      "args": ["mcp"]
+    }
+  }
+}

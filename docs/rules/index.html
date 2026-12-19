@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>frisk v0.3.0 Detection Rule Catalog — 5 Layers of Git Supply-Chain Checks</title>
+  <meta name="description" content="Complete reference of frisk v0.3.0 deterministic rule codes across GitHub reputation, Git history, IDE/AI agent configs, ZIP archives, obfuscation, lockfiles, OSV.dev, and local policy.">
+  <link rel="canonical" href="https://roothere.github.io/frisk/rules/">
+  <link rel="icon" type="image/svg+xml" href="https://roothere.github.io/frisk/assets/icon.svg">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="frisk v0.3.0 Detection Rule Catalog">
+  <meta property="og:description" content="5 deterministic layers covering GitHub reputation, Git history, IDE &amp; AI hooks, pure-Rust ZIP metadata, obfuscation, Unicode stego, and 11 lockfile formats.">
+  <meta property="og:url" content="https://roothere.github.io/frisk/rules/">
+  <meta property="og:image" content="https://roothere.github.io/frisk/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "frisk", "item": "https://roothere.github.io/frisk/" },
+          { "@type": "ListItem", "position": 2, "name": "Detection Rule Catalog", "item": "https://roothere.github.io/frisk/rules/" }
+        ]
+      },
+      {
+        "@type": "TechArticle",
+        "headline": "frisk v0.3.0 Detection Rule Catalog",
+        "description": "All 5 deterministic security layers and rule codes evaluated by frisk during --no-checkout quarantine and pre-pull audits.",
+        "datePublished": "2026-12-19",
+        "dateModified": "2026-12-19",
+        "author": { "@type": "Person", "name": "roothere", "url": "https://github.com/roothere" },
+        "mainEntityOfPage": "https://roothere.github.io/frisk/rules/"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-row">
+      <a class="brand" href="../">
+        <img src="../assets/icon.svg" alt="" width="28" height="28">
+        <span>frisk</span>
+        <span class="ver-pill">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Overview</a>
+        <a href="../guides/claude-code-git-security/">Agent Setup</a>
+        <a href="../vs/dcg/">vs dcg &amp; pmg</a>
+        <a href="../vs/microsoft-defender/">vs Defender</a>
+        <a href="./" aria-current="page">Rules</a>
+        <a class="btn-gh" href="https://github.com/roothere/frisk">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="../">frisk</a> / Detection Rule Catalog
+    </nav>
+
+    <h1>frisk v0.3.0 Detection Rule Catalog</h1>
+
+    <div class="lead-box">
+      <strong>frisk</strong> evaluates every untrusted Git repository across <strong>5 deterministic layers</strong> without requiring an LLM. All rules emit stable rule codes in terminal, JSON, MCP, and <strong>SARIF 2.1.0</strong> outputs. Non-critical findings can be tuned via strictly local <code>[policy]</code> in <code>~/.config/frisk/config.toml</code>; <code>RED</code> findings and incomplete-scan warnings can never be suppressed.
+    </div>
+
+    <h2>Layer 1 — Time &amp; GitHub Reputation</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Rule Code</th><th>Severity</th><th>Trigger</th></tr></thead>
+        <tbody>
+          <tr><td><code>DISABLED_GITHUB_REPO</code></td><td><span class="badge badge-red">RED</span></td><td>GitHub API reports repository disabled for abuse or malware</td></tr>
+          <tr><td><code>COOLING_PERIOD</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Incoming commit timestamp newer than <code>cooldown_hours</code> (default 72h)</td></tr>
+          <tr><td><code>RECENT_PUSH_COOLDOWN</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Server-observed GitHub <code>pushed_at</code> newer than cooldown (immune to forged <code>GIT_AUTHOR_DATE</code>)</td></tr>
+          <tr><td><code>FRESH_GITHUB_REPO</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>GitHub repo age under 7 days</td></tr>
+          <tr><td><code>STAR_FARM_SUSPECT</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>200+ stars under 7 days (or 0 forks under 30 days)</td></tr>
+          <tr><td><code>ARCHIVED_GITHUB_REPO</code></td><td><span class="badge badge-blue">INFO</span></td><td>GitHub API marks repository archived / read-only</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Layer 2 — Git Identity &amp; History Integrity</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Rule Code</th><th>Severity</th><th>Trigger</th></tr></thead>
+        <tbody>
+          <tr><td><code>FORCE_PUSH_OR_DIVERGED</code></td><td><span class="badge badge-red">RED</span></td><td>Upstream history rewrote or diverged from local <code>HEAD</code></td></tr>
+          <tr><td><code>FIRST_TIME_AUTHOR</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Incoming commit author email never seen in prior 500 commits</td></tr>
+          <tr><td><code>SIGNATURE_DROP</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Signed commit history suddenly receives unsigned incoming commits</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Layer 3 — IDE, Build, Archive &amp; AI Agent Surfaces</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Rule Code</th><th>Severity</th><th>Trigger</th></tr></thead>
+        <tbody>
+          <tr><td><code>DEV_AUTOEXEC_HOOK</code></td><td><span class="badge badge-red">RED</span></td><td><code>.vscode/tasks.json</code>, <code>.envrc</code>, <code>.lfsconfig</code>, Python <code>.pth</code></td></tr>
+          <tr><td><code>VSCODE_SETTINGS_RCE</code></td><td><span class="badge badge-red">RED</span></td><td><code>.vscode/settings.json</code> overriding interpreter/git/analyzer/shell paths</td></tr>
+          <tr><td><code>EDITOR_CONFIG_PAYLOAD</code></td><td><span class="badge badge-red">RED</span></td><td>Executable payload inside Zed, JetBrains <code>.idea/</code>, or Neovim/Vim project configs</td></tr>
+          <tr><td><code>PYTHON_STARTUP_PAYLOAD</code></td><td><span class="badge badge-red">RED</span></td><td>Payload execution in <code>sitecustomize.py</code>, <code>usercustomize.py</code>, <code>conftest.py</code>, or <code>noxfile.py</code></td></tr>
+          <tr><td><code>TASK_RUNNER_PAYLOAD</code></td><td><span class="badge badge-red">RED</span></td><td>Suspicious download/exec tasks in <code>mise.toml</code>, <code>flake.nix</code>, or <code>justfile</code></td></tr>
+          <tr><td><code>GITMODULES_EXEC_TRANSPORT</code></td><td><span class="badge badge-red">RED</span></td><td><code>.gitmodules</code> using executable/shell transport (normal HTTPS submodules stay clean)</td></tr>
+          <tr><td><code>DEVCONTAINER_HOST_EXEC</code> / <code>CARGO_CONFIG_EXEC</code> / <code>MSBUILD_EXEC_TASK</code> / <code>UNITY_EDITOR_EXEC</code> / <code>PYPROJECT_CUSTOM_BUILD_BACKEND</code> / <code>GITATTRIBUTES_FILTER</code></td><td><span class="badge badge-red">RED</span></td><td>Host execution in devcontainers, Cargo wrappers/linkers, MSBuild <code>&lt;Exec&gt;</code>, Unity <code>Editor/*.cs</code>, custom PEP 517 build backends, or Git filter drivers</td></tr>
+          <tr><td><code>AGENT_HOOK_INJECTION</code></td><td><span class="badge badge-red">RED</span></td><td>Command hooks inside <code>.claude/</code>, <code>.gemini/</code>, <code>.cursor/</code>, <code>.codex/</code>, <code>.agents/</code>, <code>.opencode/</code>, <code>.kiro/</code>, <code>.roo/</code>, <code>.windsurf/</code></td></tr>
+          <tr><td><code>MCP_CONFIG_EXEC_OR_REMOTE</code></td><td><span class="badge badge-red">RED</span> / <span class="badge badge-yellow">YELLOW</span></td><td>Shell/relative/remote MCP commands (<code>RED</code>) vs local stdio runtime (<code>YELLOW</code>)</td></tr>
+          <tr><td><code>ARCHIVE_PATH_ESCAPE</code> / <code>ARCHIVE_FILENAME_MISMATCH</code> / <code>ARCHIVE_DISGUISED_EXECUTABLE</code> / <code>DISGUISED_ZIP_ARCHIVE</code></td><td><span class="badge badge-red">RED</span> / <span class="badge badge-yellow">YELLOW</span></td><td>Pure-Rust ZIP metadata checks without decompression: ZipSlip <code>../</code>, Local/Central header mismatch, disguised executables</td></tr>
+          <tr><td><code>SYMLINK_ESCAPE</code> / <code>COMPILED_BINARY_IN_REPO</code></td><td><span class="badge badge-red">RED</span></td><td>Escaping Git symlinks (<code>mode 120000</code>) or native binaries (<code>.exe</code>, <code>.dll</code>, <code>.so</code>, <code>.dylib</code>, <code>.node</code>)</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Layer 4 — Payloads, Stego, CI &amp; Lockfile Hijacking</h2>
+    <ul>
+      <li><strong>Droppers &amp; shells (<span class="badge badge-red">RED</span>):</strong> <code>PIPE_TO_SHELL_DROPPER</code>, <code>POWERSHELL_ENCODED</code>, <code>POWERSHELL_PAYLOAD_EXEC</code>, <code>REVERSE_SHELL</code>, <code>SETUP_PY_EXEC</code>, <code>BUILD_RS_NET_OR_SHELL</code>, <code>CONFIG_SCRIPT_EXEC_OR_NET</code>.</li>
+      <li><strong>Obfuscation &amp; disguised assets (<span class="badge badge-red">RED</span>):</strong> <code>WHITESPACE_HIDDEN_PAYLOAD</code>, <code>FAKE_ASSET_DISGUISE</code> (4 KiB magic-byte check), <code>JS_OBFUSCATOR_PATTERN</code>, <code>OBFUSCATED_EXEC</code>, <code>HIGH_ENTROPY_EXEC_BLOB</code>, <code>HEX_ESCAPE_OBFUSCATION</code>, <code>SVG_EMBEDDED_SCRIPT</code>.</li>
+      <li><strong>AI &amp; exfiltration campaigns (<span class="badge badge-red">RED</span>):</strong> <code>AI_CLI_WEAPONIZATION</code>, <code>CREDENTIAL_HARVEST</code>, <code>CI_SECRET_EXPOSURE</code> (<code>/proc/*/mem</code>), <code>SENSITIVE_DATA_UPLOAD</code>, <code>WEBHOOK_EXFIL</code>, <code>MARKDOWN_IMAGE_EXFIL</code>, <code>MARKDOWN_REFERENCE_SECRET</code>, <code>UNICODE_TAG_SMUGGLING</code>, <code>UNICODE_VARIATION_SMUGGLING</code>, <code>UNICODE_FILLER_SMUGGLING</code>, <code>UNICODE_BIDI_TROJAN</code>, <code>HIDDEN_HTML_PROMPT_INJECTION</code>, <code>AI_PROMPT_INJECTION</code>.</li>
+      <li><strong>GitHub Actions &amp; 11 lockfile formats:</strong> <code>GHA_PR_TARGET_CHECKOUT</code>, <code>GHA_EXPRESSION_INJECTION</code>, <code>NPM_LIFECYCLE_SCRIPT</code>, <code>NPM_BIN_SHADOWING</code>, <code>LOCKFILE_UNTRUSTED_URL</code>, <code>LOCKFILE_PACKAGE_SUBSTITUTION</code>, <code>LOCKFILE_MISSING_INTEGRITY</code>, <code>DEPENDENCY_PATH_ESCAPE</code>, <code>LOCKFILE_UNTRUSTED_INSTALL_SCRIPT</code>, <code>LOCKFILE_UNTRUSTED_OVERRIDE</code>, <code>LOCKFILE_GIT_DEPENDENCY</code>.</li>
+    </ul>
+
+    <h2>Layer 5 — Private Rules, Local Policy &amp; Threat Intel</h2>
+    <p>Add private regex indicators in <code>~/.config/frisk/rules.toml</code>, enable native pure-Rust OSV.dev batch lookups across 8 package ecosystems + optional <code>zizmor</code> / <code>osv-scanner</code> with <code>--external</code>, export <strong>SARIF 2.1.0</strong> with <code>--sarif</code>, and tune non-critical noise locally in <code>~/.config/frisk/config.toml</code> under <code>[policy]</code>.</p>
+    <p>Raw Markdown version: <a href="https://raw.githubusercontent.com/roothere/frisk/main/docs/detections.md">docs/detections.md</a>.</p>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <div>frisk v0.3.0 · MIT License · <a href="../">Overview</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/roothere/frisk">GitHub</a>
+        <a href="../llms.txt">llms.txt</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

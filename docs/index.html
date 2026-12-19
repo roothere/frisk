@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>frisk — Pre-Clone Git Quarantine, Shell Hooks &amp; MCP Security Gate for AI Agents</title>
+  <meta name="description" content="frisk is a single-binary ~5.5 MB Rust security gate that scans untrusted GitHub repos in --no-checkout quarantine before AI coding agents clone or pull them. Supports 7 harnesses and MCP 2025-11-25.">
+  <link rel="canonical" href="https://roothere.github.io/frisk/">
+  <link rel="icon" type="image/svg+xml" href="https://roothere.github.io/frisk/assets/icon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="frisk — Pre-Clone Git Quarantine &amp; MCP Security Gate for AI Coding Agents">
+  <meta property="og:description" content="Stop AI coding agents from cloning malicious GitHub repos. Single ~5.5 MB Rust binary, ~10 ms shell hook pass-through, 7 agent harnesses, built-in MCP 2025-11-25 server.">
+  <meta property="og:url" content="https://roothere.github.io/frisk/">
+  <meta property="og:image" content="https://roothere.github.io/frisk/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="frisk — Pre-Clone Git Quarantine for AI Coding Agents">
+  <meta name="twitter:description" content="Scan untrusted Git repos in --no-checkout quarantine before Claude Code, Cursor, Codex, or Gemini CLI writes files to disk.">
+  <meta name="twitter:image" content="https://roothere.github.io/frisk/assets/social-preview.png">
+  <link rel="stylesheet" href="assets/site.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "frisk",
+        "url": "https://roothere.github.io/frisk/",
+        "description": "Pre-clone Git quarantine, shell hooks, and MCP security gate for AI coding agents."
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "frisk",
+        "applicationCategory": "SecurityApplication",
+        "applicationSubCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS, Windows",
+        "softwareVersion": "0.3.0",
+        "license": "https://opensource.org/license/mit",
+        "url": "https://roothere.github.io/frisk/",
+        "downloadUrl": "https://github.com/roothere/frisk/releases/tag/v0.3.0",
+        "codeRepository": "https://github.com/roothere/frisk",
+        "author": {
+          "@type": "Person",
+          "name": "roothere",
+          "url": "https://github.com/roothere"
+        },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "description": "Single-binary (~5.5 MB) MIT-licensed Rust security gate that audits untrusted Git repositories inside a --no-checkout quarantine before AI coding agents clone or pull them."
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "name": "frisk",
+        "codeRepository": "https://github.com/roothere/frisk",
+        "programmingLanguage": "Rust",
+        "license": "https://opensource.org/license/mit",
+        "runtimePlatform": "Linux, macOS, Windows",
+        "version": "0.3.0"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-row">
+      <a class="brand" href="./">
+        <img src="assets/icon.svg" alt="" width="28" height="28">
+        <span>frisk</span>
+        <span class="ver-pill">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./" aria-current="page">Overview</a>
+        <a href="guides/claude-code-git-security/">Agent Setup</a>
+        <a href="vs/dcg/">vs dcg &amp; pmg</a>
+        <a href="vs/microsoft-defender/">vs Defender</a>
+        <a href="rules/">Rules</a>
+        <a class="btn-gh" href="https://github.com/roothere/frisk">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="hero-media">
+      <img src="assets/frisk-hero-dark.svg" alt="frisk — Pre-clone Git quarantine for AI coding agents" width="900" height="320">
+    </div>
+
+    <h1>Pre-Clone Git Quarantine &amp; MCP Security Gate for AI Coding Agents</h1>
+
+    <div class="lead-box">
+      <strong>frisk</strong> is a single-binary (~5.5 MB, MIT-licensed) Rust security gate that scans untrusted Git and GitHub repositories inside a <code>--no-checkout</code> quarantine before working-tree files touch your workspace. It intercepts risky <code>git clone</code>, <code>gh repo clone</code>, <code>git pull</code>, and VCS package installs across <strong>7 AI coding harnesses</strong> (Claude Code, Gemini CLI, Cursor, Codex CLI, Windsurf Cascade, GitHub Copilot CLI, and Kiro CLI) and includes a native <strong>MCP 2025-11-25</strong> server — passing normal shell commands in <strong>~10 ms</strong> and auditing local repositories in <strong>~95 ms</strong> with zero LLM requirement.
+    </div>
+
+    <div class="cta-row">
+      <a class="btn-primary" href="#install">Install v0.3.0</a>
+      <a class="btn-secondary" href="guides/claude-code-git-security/">7-Harness Hook Guide</a>
+      <a class="btn-secondary" href="https://github.com/roothere/frisk/releases/tag/v0.3.0">Download Attested Binaries</a>
+    </div>
+
+    <div class="stats-grid" aria-label="Measured v0.3.0 metrics">
+      <div class="stat-card">
+        <div class="stat-val green">9.9 ms</div>
+        <div class="stat-label">Hook fast-pass on non-git commands (90-trigger bitmask prefilter)</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-val blue">95.6 ms</div>
+        <div class="stat-label">Local <code>--no-checkout</code> quarantine audit (zero working-tree writes)</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-val purple">7 Harnesses</div>
+        <div class="stat-label">Claude, Gemini, Cursor, Codex, Windsurf, Copilot, Kiro + MCP</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-val">5.48 MB</div>
+        <div class="stat-label">Single static Rust binary · 87 tests · 11 lockfile formats</div>
+      </div>
+    </div>
+
+    <div class="trust-note">
+      <strong>Honest trust contract:</strong> <code>GREEN</code> means no known static, lockfile, archive, or GitHub-reputation indicator was found — <strong>not</strong> that a repository is formally proven safe. <code>frisk</code> is a deterministic pre-clone/pre-pull gate, not a VM or sandbox; pair it with OS isolation, <code>dcg</code>, and <code>pmg</code>.
+    </div>
+
+    <h2>Live Terminal Demo (Offline, Zero Config Changes)</h2>
+    <p>Run <code>frisk demo --offline</code> to test <code>frisk</code> locally against two inert temporary Git fixtures — one clean control and one hostile lure containing <code>.vscode/tasks.json</code>, a disguised <code>.woff2</code> JavaScript dropper, invisible <code>U+E0042</code> Unicode Tag smuggling in <code>SKILL.md</code>, and an <code>npm postinstall</code> pipe-to-shell dropper. Nothing is executed and the temp directory auto-cleans.</p>
+    <div class="hero-media">
+      <img src="assets/frisk-demo.gif" alt="Real terminal output from frisk demo --offline showing clean GREEN fixture, hostile RED fixture with 6 findings, and Claude Code PreToolUse hook blocking core.sshCommand RCE" width="900" height="515">
+    </div>
+
+    <h2 id="how-it-works">How frisk Quarantine Works</h2>
+    <p>When an AI coding agent or developer invokes <code>git clone</code>, <code>gh repo clone</code>, <code>git pull</code>, <code>npm install owner/repo</code>, or a GitHub archive download, <code>frisk</code> enforces four deterministic checkpoints before files ever enter your workspace:</p>
+    <div class="hero-media">
+      <img src="assets/how-it-works.svg" alt="frisk quarantine architecture: Agent command to zero-alloc prefilter to --no-checkout 5-layer scan to GREEN allow or sanitized RED deny" width="900" height="390">
+    </div>
+    <ol>
+      <li><strong>Raw-byte hook prefilter (~10 ms):</strong> 99.9% of everyday agent commands (<code>ls</code>, <code>rg</code>, <code>git status</code>, <code>cargo test</code>) pass straight through before Clap argument parsing or config I/O even run.</li>
+      <li><strong>Hardened <code>--no-checkout</code> clone:</strong> Remote repositories clone into a same-volume quarantine with <code>--no-checkout --depth 1</code>, <code>core.hooksPath=/dev/null</code> (<code>NUL</code> on Windows), <code>core.fsmonitor=false</code>, <code>protocol.file.allow=never</code>, <code>GIT_NO_LAZY_FETCH=1</code>, and strict process deadlines.</li>
+      <li><strong>5-layer in-memory audit:</strong> Blobs stream via one unified <code>git cat-file --batch</code> pipe into SIMD <code>aho-corasick</code> + <code>RegexSet</code> rules, 4 KiB magic-byte file checks, pure-Rust ZIP metadata checks, 11-format lockfile + OSV.dev checks, and GitHub <code>pushed_at</code> cooldown checks.</li>
+      <li><strong>Atomic promotion or sanitized deny:</strong> Clean repositories promote to disk without a second clone (and <code>frisk pull --green</code> records exact SHAs in a locked ledger for instant <code>frisk undo</code>). Hostile repositories are deleted from quarantine and all filenames/snippets returned to your agent are stripped of ANSI escapes and invisible Unicode prompt-injection sequences.</li>
+    </ol>
+
+    <h2 id="install">Install &amp; Verify (v0.3.0)</h2>
+    <p>Install a single verified binary with Homebrew, Scoop, Cargo, or attested GitHub Release archives across Linux (x86_64 gnu/musl, ARM64), macOS (Apple Silicon &amp; Intel), and Windows (x86_64):</p>
+    <pre><code># macOS / Linux (Homebrew)
+brew install roothere/tap/frisk
+
+# Windows (Scoop)
+scoop bucket add roothere https://github.com/roothere/homebrew-tap
+scoop install roothere/frisk
+
+# From source (Rust 1.80+)
+cargo install --git https://github.com/roothere/frisk --locked
+
+# Agent Skill &amp; Claude Code Plugin
+npx skills add roothere/frisk
+# Inside Claude Code: /plugin install frisk --marketplace roothere/frisk</code></pre>
+
+    <p>Then verify your setup and install shell hooks across your AI coding tools:</p>
+    <pre><code>frisk demo --offline
+frisk install-hooks --all-agents --dry-run
+frisk install-hooks --all-agents
+frisk doctor</code></pre>
+
+    <h2>5-Layer Deterministic Defense Summary</h2>
+    <p>Every untrusted repository is evaluated across five deterministic layers without requiring an LLM. Browse every rule code in the <a href="rules/">Detection Rule Catalog</a>.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Layer</th>
+            <th>Core Signals Detected</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Time &amp; Reputation</strong></td>
+            <td>Server-observed GitHub <code>pushed_at</code> cooldown (immune to forged <code>GIT_AUTHOR_DATE</code>), committer+author commit age, <code>&lt;7d</code> fresh repos, <code>disabled</code>/<code>archived</code> status, star-farm velocity anomalies.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Identity &amp; History</strong></td>
+            <td><code>FORCE_PUSH_OR_DIVERGED</code>, <code>FIRST_TIME_AUTHOR</code> vs prior 500 commits, <code>SIGNATURE_DROP</code> when previously signed history turns unsigned.</td>
+          </tr>
+          <tr>
+            <td><strong>3. IDE, Archive &amp; AI Surfaces</strong></td>
+            <td><code>.vscode/tasks.json</code> &amp; <code>settings.json</code> RCE, Zed / JetBrains <code>.idea/</code> / Neovim configs, <code>mise</code> / <code>flake.nix</code> / <code>justfile</code>, Python startup hooks (<code>sitecustomize.py</code>, <code>conftest.py</code>, <code>noxfile.py</code>), <code>.devcontainer</code>, <code>.cargo/config.toml</code>, MSBuild <code>&lt;Exec&gt;</code>, Unity <code>Editor/*.cs</code>, pure-Rust ZIP metadata checks (ZipSlip &amp; disguised executables), and 2026 AI configs (<code>.claude/</code>, <code>.gemini/</code>, <code>.cursor/</code>, <code>.codex/</code>, <code>.mcp.json</code>, <code>SKILL.md</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>4. Payloads, Stego &amp; Lockfiles</strong></td>
+            <td>Off-screen whitespace payloads, 4 KiB magic-byte validation on fake <code>.woff2</code>/<code>.png</code>/<code>.ttf</code> assets, JS/PowerShell/Python obfuscated exec, AI-CLI yolo weaponization, Shai-Hulud credential harvesters, CI <code>/proc/*/mem</code> secret dumps, Unicode Tag/Variation/Filler/BiDi smuggling, native GitHub Actions checks, and offline lockfile audits (tarball substitution, missing <code>integrity</code>, escaping <code>file:../../</code> paths, untrusted URLs) across 11 formats.</td>
+          </tr>
+          <tr>
+            <td><strong>5. Private Rules, Policy &amp; Threat Intel</strong></td>
+            <td>Local <code>~/.config/frisk/rules.toml</code>, strictly local <code>[policy]</code> suppressions (cannot hide <code>RED</code>, ignores repo-local <code>.friskignore</code>), native OSV.dev batch queries (npm, pnpm, Yarn, Bun, Cargo, Python, Composer, Bundler), optional <code>zizmor</code> &amp; <code>osv-scanner</code> (<code>--external</code>), SARIF 2.1.0 (<code>--sarif</code>), and optional BYO-LLM <code>frisk explain</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>How frisk Fits Into Your AI Agent Security Stack</h2>
+    <p><code>frisk</code> complements existing command guardrails, package-registry scanners, and endpoint antivirus rather than replacing them. Read the dedicated <a href="vs/dcg/">frisk vs dcg &amp; pmg comparison</a> and <a href="vs/microsoft-defender/">frisk vs Microsoft Defender breakdown</a>.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Tool</th>
+            <th>Control Point</th>
+            <th>Primary Role</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>frisk</strong></td>
+            <td>Pre-clone <code>--no-checkout</code> quarantine, pre-pull <code>HEAD..@{u}</code> audit, 7-harness hooks &amp; MCP</td>
+            <td>Stops infected Git repositories, IDE hooks, disguised assets, and prompt injections before files hit disk</td>
+          </tr>
+          <tr>
+            <td><strong>dcg</strong></td>
+            <td>Shell pre-execution</td>
+            <td>Blocks destructive local commands (<code>rm -rf</code>, <code>git reset --hard</code>)</td>
+          </tr>
+          <tr>
+            <td><strong>pmg</strong></td>
+            <td>Package registry install</td>
+            <td>Guards <code>npm</code>/<code>pip</code>/<code>uv</code> registry installs after a project is cloned</td>
+          </tr>
+          <tr>
+            <td><strong>zizmor</strong></td>
+            <td>GitHub Actions static analysis</td>
+            <td>Deep CI/CD workflow auditing (auto-invoked by <code>frisk --external</code>)</td>
+          </tr>
+          <tr>
+            <td><strong>Microsoft Defender</strong></td>
+            <td>OS endpoint &amp; runtime EDR</td>
+            <td>Detects known compiled malware binaries and post-execution host abuse</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Frequently Asked Questions</h2>
+    <h3>Does Microsoft Defender already catch malicious Git repositories?</h3>
+    <p>No. Endpoint antivirus focuses on compiled malware binaries after files touch disk or execute, whereas repository supply-chain attacks routinely use plain-text IDE configs (<code>.vscode/tasks.json</code>), <code>npm postinstall</code> scripts, Python test hooks (<code>conftest.py</code>), and hidden Unicode prompt injections executed by trusted developer runtimes. See <a href="vs/microsoft-defender/">frisk vs Microsoft Defender</a> for the full breakdown.</p>
+
+    <h3>Which AI coding agents work with frisk out of the box?</h3>
+    <p><code>frisk install-hooks</code> natively configures <strong>Claude Code</strong>, <strong>Gemini CLI</strong>, <strong>Cursor</strong>, <strong>Codex CLI</strong>, <strong>Windsurf Cascade</strong>, <strong>GitHub Copilot CLI</strong>, and <strong>Kiro CLI</strong>, and <code>frisk mcp</code> works with any MCP <code>2025-11-25</code> or <code>2024-11-05</code> client. Follow the <a href="guides/claude-code-git-security/">step-by-step agent security guide</a>.</p>
+
+    <h3>Can a malicious repository bypass frisk using <code>.friskignore</code> or long single-line files?</h3>
+    <p>No. <code>frisk</code> ignores repo-local configuration and ignore files completely — policy suppressions are read strictly from your local <code>config.toml</code> and can never suppress <code>RED</code> findings or incomplete-scan warnings. Diff and blob streaming enforce bounded pre-newline reads and fail-closed Git error handling to defeat OOM and truncation evasion.</p>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <div>frisk v0.3.0 · MIT License · Built by <a href="https://github.com/roothere">roothere</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/roothere/frisk">GitHub</a>
+        <a href="https://github.com/roothere/frisk/releases">Releases</a>
+        <a href="https://github.com/roothere/frisk/blob/main/SECURITY.md">SECURITY.md</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="sitemap.xml">sitemap.xml</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

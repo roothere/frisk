@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>frisk vs Microsoft Defender — Why Antivirus Misses Malicious Git Repositories</title>
+  <meta name="description" content="Honest technical comparison of Microsoft Defender and frisk: why endpoint antivirus misses .vscode/tasks.json, npm postinstall, lockfile hijacking, and hidden Unicode prompt injections in Git repos.">
+  <link rel="canonical" href="https://roothere.github.io/frisk/vs/microsoft-defender/">
+  <link rel="icon" type="image/svg+xml" href="https://roothere.github.io/frisk/assets/icon.svg">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="frisk vs Microsoft Defender: Why Antivirus Alone Misses Malicious Git Repos">
+  <meta property="og:description" content="Antivirus catches known compiled binaries after checkout. frisk stops plain-text IDE hooks, postinstall droppers, lockfile substitution, and AI prompt injections before files hit disk.">
+  <meta property="og:url" content="https://roothere.github.io/frisk/vs/microsoft-defender/">
+  <meta property="og:image" content="https://roothere.github.io/frisk/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="../../assets/site.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "frisk", "item": "https://roothere.github.io/frisk/" },
+          { "@type": "ListItem", "position": 2, "name": "frisk vs Microsoft Defender", "item": "https://roothere.github.io/frisk/vs/microsoft-defender/" }
+        ]
+      },
+      {
+        "@type": "TechArticle",
+        "headline": "frisk vs Microsoft Defender: Why Antivirus Alone Misses Malicious Git Repositories",
+        "description": "Technical breakdown of five developer and AI-agent attack classes that pass endpoint antivirus cleanly and how frisk's --no-checkout quarantine catches them.",
+        "datePublished": "2026-12-19",
+        "dateModified": "2026-12-19",
+        "author": { "@type": "Person", "name": "roothere", "url": "https://github.com/roothere" },
+        "mainEntityOfPage": "https://roothere.github.io/frisk/vs/microsoft-defender/"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-row">
+      <a class="brand" href="../../">
+        <img src="../../assets/icon.svg" alt="" width="28" height="28">
+        <span>frisk</span>
+        <span class="ver-pill">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../">Overview</a>
+        <a href="../../guides/claude-code-git-security/">Agent Setup</a>
+        <a href="../dcg/">vs dcg &amp; pmg</a>
+        <a href="./" aria-current="page">vs Defender</a>
+        <a href="../../rules/">Rules</a>
+        <a class="btn-gh" href="https://github.com/roothere/frisk">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="../../">frisk</a> / frisk vs Microsoft Defender
+    </nav>
+
+    <h1>frisk vs Microsoft Defender: Why Antivirus Misses Malicious Git Repositories</h1>
+
+    <div class="lead-box">
+      <strong>Microsoft Defender</strong> excels at catching known compiled malware binaries (<code>.exe</code>, <code>.dll</code>, ransomware, and trojans) once files reach disk or execute, but it is structurally blind to plain-text developer supply-chain attacks. <strong>frisk</strong> operates one stage earlier — inspecting untrusted Git repositories inside a <code>--no-checkout</code> quarantine before working-tree files are written — to catch IDE auto-exec configs, <code>postinstall</code> credential stealers, lockfile tarball substitution, and invisible Unicode prompt injections targeting AI coding agents.
+    </div>
+
+    <h2>5 Repo-Borne Attack Classes Antivirus Leaves Unchecked</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Attack Class</th>
+            <th>Microsoft Defender</th>
+            <th>frisk (v0.3.0)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Plain-text IDE &amp; build hooks</strong><br><code>.vscode/tasks.json</code>, JetBrains <code>.idea/</code>, Zed, <code>.cargo/config.toml</code>, <code>conftest.py</code>, <code>package.json</code> <code>postinstall</code></td>
+            <td><span class="badge badge-red">Missed</span><br>Valid JSON/TOML/Python executed by signed <code>node.exe</code>, <code>python.exe</code>, or IDE binaries</td>
+            <td><span class="badge badge-green">Blocked RED</span><br>Detected in memory before checkout</td>
+          </tr>
+          <tr>
+            <td><strong>AI agent prompt injection &amp; hook hijacking</strong><br><code>SKILL.md</code>, <code>CLAUDE.md</code>, <code>.claude/</code> hooks, <code>.mcp.json</code>, invisible <code>U+E0042</code> Unicode Tags</td>
+            <td><span class="badge badge-red">Missed</span><br>Plain Markdown/JSON is benign to OS antivirus</td>
+            <td><span class="badge badge-green">Blocked RED / YELLOW</span><br>Detects agent hook injection, yolo flags &amp; Unicode stego; strips control chars from denial output</td>
+          </tr>
+          <tr>
+            <td><strong>Git &amp; GitHub supply-chain context</strong><br>2-day-old star-farmed repo, sudden <code>force push</code>, new unsigned author, OpenSSF <code>MAL-*</code></td>
+            <td><span class="badge badge-red">Missed</span><br>No awareness of Git history or GitHub metadata</td>
+            <td><span class="badge badge-green">Detected</span><br>Server-observed <code>pushed_at</code> cooldown, 500-commit author history, OSV.dev batch check</td>
+          </tr>
+          <tr>
+            <td><strong>Lockfile &amp; ZIP archive tricks</strong><br>npm tarball package substitution, missing <code>integrity</code>, <code>file:../../</code> escape, ZipSlip <code>../</code></td>
+            <td><span class="badge badge-yellow">Post-extract only</span><br>Only scans after extraction or execution</td>
+            <td><span class="badge badge-green">Blocked pre-checkout</span><br>11 lockfile formats + pure-Rust ZIP header audit without decompressing</td>
+          </tr>
+          <tr>
+            <td><strong>Known compiled Windows malware &amp; host EDR</strong><br>Signed/unsigned trojans, memory injection, ransomware behavior</td>
+            <td><span class="badge badge-green">Strong</span><br>Primary OS defense layer</td>
+            <td><span class="badge badge-yellow">Flags binary presence</span><br><code>COMPILED_BINARY_IN_REPO</code> flags committed binaries; not an OS EDR</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Where Each Tool Belongs</h2>
+    <p>Keep <strong>Microsoft Defender</strong> (or your OS endpoint protection) enabled as your host-level defense against compiled malware and runtime host abuse. Add <strong>frisk</strong> as the pre-clone and pre-pull checkpoint specifically designed for Git workflows and autonomous AI coding agents across Windows, macOS, and Linux.</p>
+
+    <div class="cta-row">
+      <a class="btn-primary" href="../../#install">Install frisk v0.3.0</a>
+      <a class="btn-secondary" href="../dcg/">Compare with dcg, pmg &amp; zizmor</a>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <div>frisk v0.3.0 · MIT License · <a href="../../">Overview</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/roothere/frisk">GitHub</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

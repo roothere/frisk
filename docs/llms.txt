@@ -1,0 +1,18 @@
+# frisk
+
+> Pre-clone Git quarantine, shell hooks for 7 AI coding harnesses, and built-in MCP 2025-11-25 server in a single ~5.5 MB MIT-licensed Rust binary.
+
+## Documentation & Guides
+
+- [Overview & Install](https://roothere.github.io/frisk/): Architecture, verified benchmarks, 5-layer defense summary, Homebrew/Scoop/Cargo install, and FAQ.
+- [AI Coding Agent Git Security Guide](https://roothere.github.io/frisk/guides/claude-code-git-security/): Step-by-step hook and MCP setup for Claude Code, Gemini CLI, Cursor, Codex CLI, Windsurf Cascade, GitHub Copilot CLI, and Kiro CLI.
+- [frisk vs dcg vs pmg vs zizmor](https://roothere.github.io/frisk/vs/dcg/): Layer-by-layer comparison of complementary AI coding agent security tools.
+- [frisk vs Microsoft Defender](https://roothere.github.io/frisk/vs/microsoft-defender/): Why endpoint antivirus misses repo-borne IDE hooks, postinstall scripts, lockfile substitution, and Unicode prompt injection.
+- [Detection Rule Catalog (v0.3.0)](https://roothere.github.io/frisk/rules/): All 5 deterministic layers and rule codes across IDE configs, AI harnesses, lockfiles, ZIP headers, and GitHub reputation.
+
+## Repository & Machine-Readable Specs
+
+- [GitHub Repository](https://github.com/roothere/frisk): Source code, 87 tests, and 6-platform attested binaries.
+- [Full Agent Spec (llms.txt)](https://raw.githubusercontent.com/roothere/frisk/main/llms.txt): Exact CLI flags, exit codes, hook JSON shapes, and MCP tool schemas.
+- [Detection Catalog Markdown](https://raw.githubusercontent.com/roothere/frisk/main/docs/detections.md): Raw Markdown rule reference.
+- [Security Policy & Threat Model](https://github.com/roothere/frisk/blob/main/SECURITY.md): Honest trust contract and network egress list.

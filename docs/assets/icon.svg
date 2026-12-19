@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="512" height="512" role="img" aria-label="frisk icon">
+  <defs>
+    <linearGradient id="ldBoxBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#131922"/>
+      <stop offset="100%" stop-color="#0B0F16"/>
+    </linearGradient>
+    <linearGradient id="ldBoxRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A371F7" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#30363D" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#3FB950" stop-opacity="0.72"/>
+    </linearGradient>
+    <radialGradient id="ldGlowPurple" cx="80%" cy="22%" r="55%">
+      <stop offset="0%" stop-color="#8957E5" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#8957E5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ldGlowGreen" cx="30%" cy="85%" r="55%">
+      <stop offset="0%" stop-color="#3FB950" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#3FB950" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ldStem" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#3FB950"/>
+      <stop offset="46%" stop-color="#58A6FF"/>
+      <stop offset="100%" stop-color="#F0F6FC"/>
+    </linearGradient>
+    <linearGradient id="ldPurpleBranch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E6EDF3"/>
+      <stop offset="32%" stop-color="#8957E5"/>
+      <stop offset="100%" stop-color="#BC8CFF"/>
+    </linearGradient>
+    <linearGradient id="ldGreenBranch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#58A6FF"/>
+      <stop offset="40%" stop-color="#238636"/>
+      <stop offset="100%" stop-color="#56D364"/>
+    </linearGradient>
+    <filter id="ldSoftGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.8" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#ldBoxBg)" stroke="url(#ldBoxRim)" stroke-width="2.4"/>
+  <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#ldGlowPurple)"/>
+  <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#ldGlowGreen)"/>
+  <g opacity="0.28">
+    <path d="M22 100 V20" stroke="#30363D" stroke-width="1.4" stroke-dasharray="3 5"/>
+    <path d="M60 18 V102" stroke="#58A6FF" stroke-width="1.5" stroke-dasharray="3 4"/>
+    <path d="M98 20 V100" stroke="#30363D" stroke-width="1.4" stroke-dasharray="3 5"/>
+    <path d="M85 26 C96 26, 98 42, 90 52" fill="none" stroke="#8957E5" stroke-width="1.6" stroke-dasharray="2.5 3.5"/>
+  </g>
+  <line x1="36" y1="30" x2="36" y2="90" stroke="url(#ldStem)" stroke-width="10.5" stroke-linecap="round"/>
+  <path d="M36 44 C36 30, 44 26, 58 26 H85" fill="none" stroke="url(#ldPurpleBranch)" stroke-width="10.5" stroke-linecap="round"/>
+  <path d="M36 72 C36 60, 44 57, 58 57 H76" fill="none" stroke="url(#ldGreenBranch)" stroke-width="10.5" stroke-linecap="round"/>
+  <circle cx="36" cy="90" r="8.8" fill="#0D1117" stroke="#3FB950" stroke-width="4.2"/>
+  <circle cx="36" cy="90" r="2.8" fill="#7EE787"/>
+  <circle cx="36" cy="60" r="5.6" fill="#0D1117" stroke="#58A6FF" stroke-width="3.2"/>
+  <circle cx="85" cy="26" r="9.4" fill="#0D1117" stroke="#A371F7" stroke-width="4.4" filter="url(#ldSoftGlow)"/>
+  <circle cx="85" cy="26" r="3.1" fill="#D2A8FF"/>
+  <circle cx="76" cy="57" r="8.8" fill="#3FB950" stroke="#0D1117" stroke-width="2.8" filter="url(#ldSoftGlow)"/>
+  <circle cx="76" cy="57" r="2.8" fill="#E6EDF3"/>
+</svg>
