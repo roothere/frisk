@@ -355,7 +355,7 @@ fn audit_quarantined_repo(
     //    - Lockfiles & GitHub workflows (reusing the SAME single cat-file batch!)
     const MAX_SCANNED_TEXT_FILES: usize = 250;
     const MAX_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
-    const MAX_HIGH_RISK_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_HIGH_RISK_FILE_BYTES: u64 = scanner::MAX_PRIORITY_BLOB_BYTES as u64;
     const MAX_REGULAR_FILE_BYTES: u64 = 256 * 1024;
     const MAX_EXTENSIONLESS_BYTES: u64 = 64 * 1024;
     const MAX_SCANNED_ASSETS: usize = 250;
@@ -482,7 +482,8 @@ fn audit_quarantined_repo(
             continue;
         }
 
-        let is_build_ci = scanner::is_build_or_ci_surface(&path_low, file_name);
+        let is_build_ci = scanner::is_build_or_ci_surface(&path_low, file_name)
+            || scanner::is_workspace_payload_path(&path_low, file_name);
         let prio = priority_for_normalized(&path_low, file_name, is_autoexec, is_ai, is_build_ci);
         if prio <= 1 {
             if e.size <= MAX_HIGH_RISK_FILE_BYTES {
