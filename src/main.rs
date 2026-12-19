@@ -50,11 +50,11 @@ enum Commands {
         /// Skip GitHub API metadata lookup during clone interception
         #[arg(long)]
         no_github_meta: bool,
-        /// Target AI harness response schema (auto|claude|gemini|cursor)
+        /// Target hook protocol (auto|claude|gemini|cursor|codex|windsurf|copilot|kiro)
         #[arg(long, default_value = "auto")]
         harness: String,
     },
-    /// Install `frisk hook` into AI coding agent settings (Claude Code, Gemini CLI, Cursor)
+    /// Install `frisk hook` into AI coding agent settings
     InstallHooks {
         /// Install into ~/.claude/settings.json
         #[arg(long)]
@@ -65,7 +65,19 @@ enum Commands {
         /// Install into ~/.cursor/hooks.json
         #[arg(long)]
         cursor: bool,
-        /// Install into all supported agent configs (Claude Code, Gemini CLI, Cursor)
+        /// Install into Codex CLI's user hooks (review and trust in Codex after installing)
+        #[arg(long)]
+        codex: bool,
+        /// Install into Windsurf Cascade's user hooks
+        #[arg(long)]
+        windsurf: bool,
+        /// Install into GitHub Copilot CLI's user hooks
+        #[arg(long)]
+        copilot: bool,
+        /// Install into Kiro CLI V3's global hooks
+        #[arg(long)]
+        kiro: bool,
+        /// Install into all supported agent configs
         #[arg(long)]
         all_agents: bool,
         /// Register hook with `--strict` (block YELLOW as well as RED)
@@ -326,21 +338,72 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
             claude,
             gemini,
             cursor,
+            codex,
+            windsurf,
+            copilot,
+            kiro,
             all_agents,
             strict,
             dry_run,
         } => {
-            let none_selected = !claude && !gemini && !cursor;
-            let do_claude = *all_agents || *claude || none_selected;
-            let do_gemini = *all_agents || *gemini;
-            let do_cursor = *all_agents || *cursor;
-            let logs = hook::install_agent_hooks(
-                do_claude, do_gemini, do_cursor, *strict, *dry_run,
-            )?;
+            let mut selected: Vec<_> = [
+                (claude, hook::Harness::Claude),
+                (gemini, hook::Harness::Gemini),
+                (cursor, hook::Harness::Cursor),
+                (codex, hook::Harness::Codex),
+                (windsurf, hook::Harness::Windsurf),
+                (copilot, hook::Harness::Copilot),
+                (kiro, hook::Harness::Kiro),
+            ]
+            .into_iter()
+            .filter_map(|(flag, harness)| flag.then_some(harness))
+            .collect();
+            if selected.is_empty() {
+                selected.push(hook::Harness::Claude);
+            }
+            let harnesses = if *all_agents {
+                hook::Harness::INSTALLABLE
+            } else {
+                &selected
+            };
+            let logs = hook::install_agent_hooks(harnesses, *strict, *dry_run)?;
             for line in logs {
                 println!("{line}");
             }
             return Ok(ExitCode::SUCCESS);
+        }
+        Commands::Hook {
+            strict,
+            no_github_meta,
+            harness,
+        } => {
+            let h = hook::Harness::from_name(harness);
+            let raw = match pre_read_hook_stdin {
+                Some(raw) => raw,
+                None => {
+                    let mut raw = String::new();
+                    io::stdin().read_to_string(&mut raw)?;
+                    raw
+                }
+            };
+            let outcome = hook::evaluate_hook_payload_with_config(&raw, *strict, h, || {
+                let (cfg, _, _) = config::load_config(cli.config.as_deref())?;
+                let check_meta = !no_github_meta && cfg.check_github_meta;
+                Ok((cfg, check_meta))
+            })?;
+            if let Some(json_out) = outcome.decision_json {
+                // Structured decisions use exit 0. Exit-code protocols use stderr and exit 2.
+                println!("{json_out}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            if let Some(note) = outcome.stderr_note {
+                eprintln!("{note}");
+            }
+            return Ok(if outcome.blocked {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            });
         }
         Commands::Demo { offline: _ } => return run_offline_demo(),
         Commands::Init { force, cooldown } => {
@@ -410,42 +473,12 @@ fn run(pre_read_hook_stdin: Option<String>) -> Result<ExitCode> {
     }
 
     match cli.command {
-        Commands::Doctor { .. } => unreachable!(),
-        Commands::InstallHooks { .. } | Commands::Demo { .. } | Commands::Init { .. } => {
+        Commands::Doctor { .. }
+        | Commands::InstallHooks { .. }
+        | Commands::Hook { .. }
+        | Commands::Demo { .. }
+        | Commands::Init { .. } => {
             unreachable!()
-        }
-        Commands::Hook {
-            strict,
-            no_github_meta,
-            harness,
-        } => {
-            let h = match harness.to_ascii_lowercase().as_str() {
-                "claude" => hook::Harness::Claude,
-                "gemini" => hook::Harness::Gemini,
-                "cursor" => hook::Harness::Cursor,
-                _ => hook::Harness::Auto,
-            };
-            let check_meta = !no_github_meta && cfg.check_github_meta;
-            let outcome = match pre_read_hook_stdin {
-                Some(raw) => {
-                    hook::evaluate_hook_payload_for_harness(&raw, &cfg, strict, check_meta, h)?
-                }
-                None => hook::run_pretool_hook(&cfg, strict, check_meta, h)?,
-            };
-            if let Some(json_out) = outcome.decision_json {
-                // Exit 0 with structured JSON decision on stdout per Claude Code, Gemini CLI,
-                // and Cursor hook specs (exit 2 discards stdout JSON in Claude/Gemini).
-                println!("{json_out}");
-                return Ok(ExitCode::SUCCESS);
-            }
-            if let Some(note) = outcome.stderr_note {
-                eprintln!("{note}");
-            }
-            if outcome.blocked {
-                Ok(ExitCode::from(2))
-            } else {
-                Ok(ExitCode::SUCCESS)
-            }
         }
 
         Commands::Mcp => {

@@ -642,6 +642,13 @@ fn test_pretool_hook_blocks_poisoned_clone_and_allows_clean_and_benign() {
     git_ok(&fx.upstream_work, &["commit", "-m", "inject"], &[]);
     git_ok(&fx.upstream_work, &["push", "origin", "main"], &[]);
 
+    let wrapped_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "PowerShell",
+        "tool_input": {
+            "command": format!(r#"Start-Process git -ArgumentList 'clone','"{}"'"#, fx.bare.display()),
+        }
+    });
     let mut child3 = Command::new(bin())
         .env("FRISK_DATA_DIR", &fx.data_dir)
         .args(["hook", "--no-github-meta"])
@@ -654,7 +661,7 @@ fn test_pretool_hook_blocks_poisoned_clone_and_allows_clean_and_benign() {
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(clean_payload.to_string().as_bytes())
+        .write_all(wrapped_payload.to_string().as_bytes())
         .unwrap();
     let res3 = child3.wait_with_output().unwrap();
     assert_eq!(
@@ -1675,6 +1682,122 @@ fn test_multi_pull_multi_undo_branch_guard_and_cli_edge_cases() {
 }
 
 #[test]
+fn test_hook_harness_responses_and_benign_commands_through_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_config = tmp.path().join("broken.toml");
+    fs::write(&bad_config, "[").unwrap();
+    let run_hook = |harness: &str, payload: &str| {
+        let mut child = Command::new(bin())
+            .env("FRISK_CONFIG", &bad_config)
+            .args(["hook", "--harness", harness, "--no-github-meta"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let command = "git clone --recurse-submodules https://example.invalid/project.git";
+    let cases = [
+        (
+            "claude",
+            json!({"hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":command}}),
+            "/hookSpecificOutput/permissionDecision",
+        ),
+        (
+            "codex",
+            json!({"hook_event_name":"PreToolUse","turn_id":"test-turn","tool_name":"Bash","tool_input":{"command":command}}),
+            "/hookSpecificOutput/permissionDecision",
+        ),
+        (
+            "gemini",
+            json!({"hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":command}}),
+            "/decision",
+        ),
+        (
+            "cursor",
+            json!({"hook_event_name":"beforeShellExecution","command":command}),
+            "/permission",
+        ),
+        (
+            "copilot",
+            json!({"toolName":"powershell","toolArgs":{"command":command}}),
+            "/permissionDecision",
+        ),
+        (
+            "copilot",
+            json!({"toolName":"bash","toolArgs":json!({"command":command}).to_string()}),
+            "/permissionDecision",
+        ),
+        (
+            "windsurf",
+            json!({"agent_action_name":"pre_run_command","tool_info":{"command_line":command}}),
+            "",
+        ),
+        (
+            "kiro",
+            json!({"hook_event_name":"PreToolUse","tool_name":"execute_pwsh","tool_input":{"command":command}}),
+            "",
+        ),
+    ];
+    for (harness, payload, pointer) in cases {
+        for selected in [harness, "auto"] {
+            let result = run_hook(selected, &format!("\u{feff}{payload}"));
+            if pointer.is_empty() {
+                assert_eq!(result.status.code(), Some(2), "{harness}: {result:?}");
+                assert!(result.stdout.is_empty(), "{harness}: {result:?}");
+                assert!(String::from_utf8_lossy(&result.stderr).contains("recursive acquisition"));
+            } else {
+                assert!(result.status.success(), "{harness}: {result:?}");
+                let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+                assert_eq!(
+                    value.pointer(pointer).and_then(Value::as_str),
+                    Some("deny"),
+                    "{harness}"
+                );
+                if harness == "cursor" {
+                    assert!(value["user_message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("recursive acquisition"));
+                    assert_eq!(value["user_message"], value["agent_message"]);
+                }
+            }
+        }
+    }
+    let ignored = [
+        json!({"toolName":"edit","toolArgs":{"command":command}}),
+        json!({"agent_action_name":"post_run_command","tool_info":{"command_line":command}}),
+        json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":command}}),
+    ];
+    for payload in ignored.into_iter().chain(
+        [
+            r#"git commit -m "fix git clone parsing""#,
+            r#"git log --grep="clone""#,
+            r#"rg "git clone" src/"#,
+            r#"echo "run git pull""#,
+            "cargo test clone",
+            "npm test",
+            "python3 app.py",
+            "curl https://api.example.com/health",
+        ]
+        .map(|command| json!({"tool_name":"Bash","tool_input":{"command":command}})),
+    ) {
+        let result = run_hook("auto", &payload.to_string());
+        assert!(
+            result.status.success() && result.stdout.is_empty() && result.stderr.is_empty(),
+            "{payload}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn test_hook_e2e_subdir_pull_blocks_red_and_git_fetch_u_passes() {
     let fx = RepoFixture::new("hook-sub-pull");
     let sub = fx.local_clone.join("packages/core");
@@ -1692,23 +1815,47 @@ fn test_hook_e2e_subdir_pull_blocks_red_and_git_fetch_u_passes() {
     git_ok(&fx.upstream_work, &["push", "origin", "main"], &[]);
 
     // 1. `cd packages/core && git pull` from repo root MUST walk up to `.git` and DENY!
-    let pull_sub = json!({
-        "tool_name": "Bash",
-        "cwd": fx.local_clone.display().to_string(),
-        "tool_input": { "command": "cd packages/core && git pull" }
-    });
-    let mut c1 = Command::new(bin())
-        .env("FRISK_DATA_DIR", &fx.data_dir)
-        .args(["hook", "--no-github-meta"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    c1.stdin.as_mut().unwrap().write_all(pull_sub.to_string().as_bytes()).unwrap();
-    let r1 = c1.wait_with_output().unwrap();
-    let deny: Value = serde_json::from_slice(&r1.stdout).expect("expected deny JSON for subdir pull");
-    assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+    for (payload, pointer) in [
+        (
+            json!({
+                "tool_name": "Bash",
+                "cwd": fx.local_clone,
+                "tool_input": { "command": "cd packages/core && git pull" },
+            }),
+            "/hookSpecificOutput/permissionDecision",
+        ),
+        (
+            json!({
+                "hook_event_name": "BeforeTool",
+                "tool_name": "run_shell_command",
+                "cwd": fx.root,
+                "tool_input": { "command": "git pull", "dir_path": "hook-sub-pull/packages/core" },
+            }),
+            "/decision",
+        ),
+        (
+            json!({
+                "tool_name": "Bash",
+                "cwd": fx.root,
+                "tool_input": { "command": "git --git-dir=hook-sub-pull/.git --work-tree=hook-sub-pull pull" },
+            }),
+            "/hookSpecificOutput/permissionDecision",
+        ),
+    ] {
+        let mut child = Command::new(bin())
+            .env("FRISK_DATA_DIR", &fx.data_dir)
+            .args(["hook", "--no-github-meta"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        let result = child.wait_with_output().unwrap();
+        let deny: Value = serde_json::from_slice(&result.stdout)
+            .unwrap_or_else(|_| panic!("expected deny JSON for {payload}: {result:?}"));
+        assert_eq!(deny.pointer(pointer).and_then(Value::as_str), Some("deny"));
+    }
 
     // 2. `git fetch -u origin main:main` MUST NOT be falsely blocked as `--upload-pack`
     let fetch_u = json!({
