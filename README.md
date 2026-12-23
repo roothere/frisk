@@ -255,9 +255,11 @@ Suppress known non-critical noise strictly from your local `~/.config/frisk/conf
 allow_codes = ["AI_AGENT_CONFIG_PRESENT"]
 ignore_paths = ["fixtures/"]
 trusted_installer_domains = ["downloads.acme.example"]
+trusted_mcp_hosts = ["mcp.context7.com"]
+trusted_mcp_servers = ["company-docs"]
 ```
 
-`trusted_installer_domains` extends the built-in official vendor installer allowlist; matching requires HTTPS and every URL on the `curl | sh` line to be on a trusted domain (subdomains included).
+`trusted_installer_domains` extends the built-in official vendor installer allowlist; matching requires HTTPS and every URL on the `curl | sh` line to be on a trusted domain (subdomains included). `trusted_mcp_hosts` and `trusted_mcp_servers` are explicit local allowlists for `frisk mcp audit` (`MCP_REMOTE_SERVER`, and `MCP_UNPINNED_RUNNER` for named servers); exact package pins such as `@scope/pkg@1.2.3` are accepted without allowlisting, while `@latest`, ranges, and unversioned packages remain `YELLOW`.
 
 | Mode | Exit `0` | Exit `2` | Exit `3` |
 |---|---|---|---|

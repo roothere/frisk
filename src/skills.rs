@@ -809,19 +809,16 @@ pub fn audit_paths(paths: &[String], installed: bool) -> Result<SkillsAuditRepor
         .map(|s| s.name.as_str())
         .collect();
     let mut capability_warnings = Vec::new();
-    if !private.is_empty() && !egress.is_empty() {
-        let only_same = private.len() == 1 && egress.len() == 1 && private == egress;
-        if !only_same {
-            let mut priv_s: Vec<&str> = private.iter().copied().collect();
-            priv_s.sort_unstable();
-            let mut egr_s: Vec<&str> = egress.iter().copied().collect();
-            egr_s.sort_unstable();
-            capability_warnings.push(format!(
-                "Lethal-trifecta skill set: private-data access in [{}] combined with external egress in [{}]",
-                priv_s.join(", "),
-                egr_s.join(", ")
-            ));
-        }
+    if !private.is_empty() && !egress.is_empty() && private != egress {
+        let mut priv_s: Vec<&str> = private.iter().copied().collect();
+        priv_s.sort_unstable();
+        let mut egr_s: Vec<&str> = egress.iter().copied().collect();
+        egr_s.sort_unstable();
+        capability_warnings.push(format!(
+            "Lethal-trifecta skill set: private-data access in [{}] combined with external egress in [{}]",
+            priv_s.join(", "),
+            egr_s.join(", ")
+        ));
     }
     Ok(SkillsAuditReport {
         roots,

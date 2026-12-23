@@ -129,7 +129,6 @@ pub fn default_config_paths() -> Vec<PathBuf> {
             ".codex/hooks.json",
             ".codex/AGENTS.md",
             ".cursor/hooks.json",
-            ".cursor/mcp.json",
             ".gemini/settings.json",
             ".gemini/GEMINI.md",
             ".config/opencode/opencode.json",
@@ -163,9 +162,7 @@ pub fn default_config_paths() -> Vec<PathBuf> {
             ".claude/CLAUDE.local.md",
             ".codex/config.toml",
             ".cursor/hooks.json",
-            ".cursor/mcp.json",
             ".gemini/settings.json",
-            ".mcp.json",
         ] {
             let p = cwd.join(rel);
             if p.is_file() {
@@ -174,7 +171,6 @@ pub fn default_config_paths() -> Vec<PathBuf> {
         }
         collect_md_dir(&cwd.join(".claude/commands"), &mut candidates);
         collect_md_dir(&cwd.join(".claude/agents"), &mut candidates);
-        collect_md_dir(&cwd.join(".claude/skills"), &mut candidates);
         collect_md_dir(&cwd.join(".cursor/rules"), &mut candidates);
     }
     let mut out = Vec::new();
@@ -304,11 +300,30 @@ fn looks_like_placeholder(token: &str) -> bool {
         || low.chars().filter(|c| *c == 'x' || *c == 'X').count() >= 8
 }
 
+fn secret_boundary_ok(text: &str, start: usize, kind: &str) -> bool {
+    if kind == "private key block" {
+        return true;
+    }
+    let Some(prefix) = text.get(..start) else {
+        return true;
+    };
+    let Some(prev) = prefix.chars().next_back() else {
+        return true;
+    };
+    if prev.is_ascii_alphanumeric() || prev == '_' {
+        return false;
+    }
+    !(prev == '-' && kind.contains("API key"))
+}
+
 /// Returns distinct kinds of provider-looking secrets found in text (values are never returned).
 pub fn detect_secret_kinds(text: &str) -> Vec<&'static str> {
     let mut kinds: Vec<&'static str> = Vec::new();
     for rule in secret_rules() {
         for m in rule.regex.find_iter(text) {
+            if !secret_boundary_ok(text, m.start(), rule.kind) {
+                continue;
+            }
             let token = m.as_str();
             if rule.kind != "private key block" && looks_like_placeholder(token) {
                 continue;
@@ -382,6 +397,10 @@ fn audit_config_file(path: &Path, custom_rules: &[crate::config::CompiledCustomR
     let mut ps = PayloadScanner::new_with_bundle(custom_rules, true);
     ps.scan_file_text(&path_str, &text);
     for f in ps.finish() {
+        // Remote MCP endpoints are audited (with local trust allowlist) by `frisk mcp audit`.
+        if f.code == "MCP_CONFIG_EXEC_OR_REMOTE" {
+            continue;
+        }
         push_dedup(&mut findings, f);
     }
 
@@ -659,6 +678,8 @@ mod tests {
         assert!(detect_secret_kinds("token ghp_abcdefghijklmnopqrstuvwxyz0123456789").contains(&"GitHub token"));
         assert!(detect_secret_kinds("placeholder sk-ant-exampleexampleexampleexample").is_empty());
         assert!(detect_secret_kinds("env API_KEY=${API_KEY}").is_empty());
+        // An opaque provider key containing "sk_live_" inside a different prefix must not be mislabeled as Stripe.
+        assert!(!detect_secret_kinds("apiKey=cr_sk_live_abcdefghijklmnopqrstuvwxyz").contains(&"Stripe key"));
     }
 
     #[test]

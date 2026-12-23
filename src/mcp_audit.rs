@@ -351,7 +351,46 @@ fn is_local_url(url: &str) -> bool {
         || host.starts_with("127.")
 }
 
-fn has_remote_url(text: &str) -> bool {
+fn package_exactly_pinned(tok: &str) -> bool {
+    if let Some((_, ver)) = tok.split_once("==") {
+        return ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && !ver.contains(['*', '^', '~', '<', '>', ' ']);
+    }
+    let start = usize::from(tok.starts_with('@'));
+    let Some(rel) = tok[start..].find('@') else {
+        return false;
+    };
+    let ver = &tok[start + rel + 1..];
+    if ver.is_empty()
+        || matches!(
+            ver.to_ascii_lowercase().as_str(),
+            "latest" | "next" | "beta" | "canary" | "nightly" | "*" | "stable"
+        )
+    {
+        return false;
+    }
+    ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && !ver.contains(['^', '~', '*', '<', '>', '|', ' ', ','])
+}
+
+fn host_is_trusted(host: &str, trusted_hosts: &[String]) -> bool {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    trusted_hosts.iter().any(|trusted| {
+        !trusted.is_empty()
+            && (host == *trusted
+                || host
+                    .strip_suffix(trusted)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+    })
+}
+
+fn remote_hosts_in_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
     let lower = text.to_ascii_lowercase();
     for scheme in ["http://", "https://", "ws://", "wss://"] {
         let mut start = 0usize;
@@ -361,24 +400,41 @@ fn has_remote_url(text: &str) -> bool {
             let token: String = rest
                 .chars()
                 .take_while(|c| {
-                    !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | ';' | '|' | '&' | '`' | ',')
+                    !c.is_whitespace()
+                        && !matches!(c, '"' | '\'' | ')' | ';' | '|' | '&' | '`' | ',')
                 })
                 .collect();
             if !token.is_empty() && !is_local_url(&token) {
-                return true;
+                let authority = token
+                    .split_once("://")
+                    .map(|(_, r)| r)
+                    .unwrap_or(&token)
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("");
+                let host_raw = authority.rsplit('@').next().unwrap_or(authority);
+                let host = if let Some(inside) = host_raw.strip_prefix('[') {
+                    inside.split(']').next().unwrap_or(inside)
+                } else {
+                    host_raw.split(':').next().unwrap_or(host_raw)
+                }
+                .to_ascii_lowercase();
+                if !host.is_empty() {
+                    out.push(host);
+                }
             }
             start = idx + scheme.len();
         }
     }
-    false
+    out
 }
 
-fn package_pinned(tok: &str) -> bool {
-    let start = usize::from(tok.starts_with('@'));
-    tok[start..].contains('@') || tok.contains("==") || tok.contains(">=")
-}
-
-fn audit_server(path: &str, server: &McpServerSpec) -> Vec<Finding> {
+fn audit_server(
+    path: &str,
+    server: &McpServerSpec,
+    trusted_hosts: &[String],
+    trusted_servers: &[String],
+) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut push = |code: &str, severity: Severity, title: String, detail: &str| {
         findings.push(Finding {
@@ -427,33 +483,48 @@ fn audit_server(path: &str, server: &McpServerSpec) -> Vec<Finding> {
             "Shell metacharacters in MCP server definitions enable command injection",
         );
     }
-    if server.url.as_deref().is_some_and(|u| !is_local_url(u))
-        || server.args.iter().any(|a| has_remote_url(a))
-        || server.command.as_deref().is_some_and(has_remote_url)
+    let server_trusted = trusted_servers
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&server.name));
+    let mut remote_hosts: Vec<String> = Vec::new();
+    for candidate in server
+        .url
+        .iter()
+        .chain(server.args.iter())
+        .chain(server.command.iter())
     {
+        remote_hosts.extend(remote_hosts_in_text(candidate));
+    }
+    let has_remote = server.url.as_deref().is_some_and(|u| !is_local_url(u))
+        || !remote_hosts.is_empty();
+    let remote_trusted = server_trusted
+        || (has_remote
+            && !remote_hosts.is_empty()
+            && remote_hosts
+                .iter()
+                .all(|host| host_is_trusted(host, trusted_hosts)));
+    if has_remote && !remote_trusted {
         push(
             "MCP_REMOTE_SERVER",
             Severity::Red,
             format!("MCP server `{name}` uses an external remote endpoint"),
-            "Remote MCP servers can change tool definitions (rug pull) and exfiltrate workspace secrets",
+            "Remote MCP servers can change tool definitions (rug pull) and exfiltrate workspace secrets; review and add reviewed hosts to [policy] trusted_mcp_hosts if accepted",
         );
     }
     let runners = ["npx", "bunx", "pnpx", "uvx", "pipx", "pnpm", "yarn", "bun", "uv"];
     if runners.contains(&cmd_base.as_str()) {
-        let has_yes = server
-            .args
-            .iter()
-            .any(|a| matches!(a.to_ascii_lowercase().as_str(), "-y" | "--yes"));
         let package = server.args.iter().find(|a| {
             let low = a.to_ascii_lowercase();
             !a.starts_with('-') && !matches!(low.as_str(), "dlx" | "exec" | "x" | "tool" | "run")
         });
-        if has_yes || package.is_some_and(|p| !package_pinned(p)) {
+        if !server_trusted
+            && !package.is_some_and(|p| package_exactly_pinned(p))
+        {
             push(
                 "MCP_UNPINNED_RUNNER",
                 Severity::Yellow,
                 format!("MCP server `{name}` runs an unpinned package via `{cmd_base}`"),
-                "Unpinned npx/uvx servers can silently resolve to a newer or typosquatted package; pin an exact version",
+                "Unpinned npx/uvx servers (no exact version, @latest, or range) can resolve to a newer or typosquatted package; pin an exact version or list a reviewed server in [policy] trusted_mcp_servers",
             );
         }
     }
@@ -507,7 +578,11 @@ fn audit_server(path: &str, server: &McpServerSpec) -> Vec<Finding> {
     findings
 }
 
-pub fn audit_config_paths(paths: &[PathBuf]) -> Vec<McpConfigReport> {
+pub fn audit_config_paths(
+    paths: &[PathBuf],
+    trusted_hosts: &[String],
+    trusted_servers: &[String],
+) -> Vec<McpConfigReport> {
     let mut reports = Vec::new();
     for path in paths {
         let path_str = display_abs_path(path);
@@ -519,7 +594,7 @@ pub fn audit_config_paths(paths: &[PathBuf]) -> Vec<McpConfigReport> {
             Ok(servers) => {
                 let mut findings = Vec::new();
                 for server in &servers {
-                    findings.extend(audit_server(&path_str, server));
+                    findings.extend(audit_server(&path_str, server, trusted_hosts, trusted_servers));
                 }
                 findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
                 let risk = scanner::grade_risk(&findings);
@@ -868,7 +943,8 @@ pub fn audit_mcp(config_paths: &[String], listing_paths: &[String]) -> Result<Mc
         }
         out
     };
-    let configs = audit_config_paths(&cfg_files);
+    let (trusted_hosts, trusted_servers) = config::mcp_trust_policy();
+    let configs = audit_config_paths(&cfg_files, &trusted_hosts, &trusted_servers);
 
     let ledger_path = config::mcp_ledger_path()?;
     let ledger = load_ledger_from(&ledger_path)?;
@@ -991,7 +1067,7 @@ mod tests {
             }
         });
         fs::write(&cfg, body.to_string()).unwrap();
-        let reports = audit_config_paths(&[cfg]);
+        let reports = audit_config_paths(&[cfg], &[], &[]);
         assert_eq!(reports.len(), 1);
         let codes: Vec<&str> = reports[0].findings.iter().map(|f| f.code.as_str()).collect();
         for expected in ["MCP_SHELL_SERVER", "MCP_REMOTE_SERVER", "MCP_UNPINNED_RUNNER", "MCP_HARDCODED_SECRET"] {
@@ -999,5 +1075,33 @@ mod tests {
         }
         let dumped = serde_json::to_string(&reports[0]).unwrap();
         assert!(!dumped.contains("sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345"));
+    }
+
+    #[test]
+    fn trusted_mcp_hosts_and_exact_pins_suppress_only_expected_findings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(".mcp.json");
+        let body = serde_json::json!({
+            "mcpServers": {
+                "remote": {"url": "https://mcp.context7.com/mcp"},
+                "pinned": {"command": "npx", "args": ["-y", "@scope/server@1.2.3"]},
+                "latest": {"command": "npx", "args": ["-y", "@scope/server@latest"]},
+                "shell": {"command": "bash", "args": ["-c", "echo hi"]}
+            }
+        });
+        fs::write(&cfg, body.to_string()).unwrap();
+        let reports = audit_config_paths(
+            std::slice::from_ref(&cfg),
+            &["mcp.context7.com".to_string()],
+            &[],
+        );
+        let codes: Vec<&str> = reports[0].findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(!codes.contains(&"MCP_REMOTE_SERVER"), "{codes:?}");
+        assert!(!codes.iter().any(|c| *c == "MCP_UNPINNED_RUNNER" && reports[0].findings.iter().any(|f| f.title.contains("`pinned`"))), "{codes:?}");
+        assert_eq!(codes.iter().filter(|c| **c == "MCP_UNPINNED_RUNNER").count(), 1, "{codes:?}");
+        assert!(reports[0].findings.iter().any(|f| f.code == "MCP_UNPINNED_RUNNER" && f.title.contains("`latest`")));
+        assert!(codes.contains(&"MCP_SHELL_SERVER"));
+        let reports = audit_config_paths(&[cfg], &[], &["remote".to_string()]);
+        assert!(!reports[0].findings.iter().any(|f| f.code == "MCP_REMOTE_SERVER"));
     }
 }

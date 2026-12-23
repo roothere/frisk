@@ -18,6 +18,11 @@ pub struct Policy {
     /// Extra vendor domains whose HTTPS `curl|sh` install lines are treated as YELLOW
     /// warnings instead of RED droppers (built-in vendor domains always apply).
     pub trusted_installer_domains: Vec<String>,
+    /// Locally reviewed MCP endpoint hosts (exact or subdomain) whose remote-server
+    /// finding is skipped by `frisk mcp audit`.
+    pub trusted_mcp_hosts: Vec<String>,
+    /// Locally reviewed MCP server names whose remote/unpinned-runner findings are skipped.
+    pub trusted_mcp_servers: Vec<String>,
 }
 
 impl Policy {
@@ -25,6 +30,8 @@ impl Policy {
         self.allow_codes.is_empty()
             && self.ignore_paths.is_empty()
             && self.trusted_installer_domains.is_empty()
+            && self.trusted_mcp_hosts.is_empty()
+            && self.trusted_mcp_servers.is_empty()
     }
 
     /// Reporting-only triage. RED and incomplete scans always remain visible.
@@ -306,6 +313,46 @@ pub fn trusted_installer_domains_cached() -> Arc<Vec<String>> {
         *guard = Some((p, mtime, Arc::clone(&domains)));
     }
     domains
+}
+
+pub fn mcp_trust_policy() -> (Vec<String>, Vec<String>) {
+    let Ok(p) = config_path() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(cfg) = toml::from_str::<Config>(raw.trim_start_matches('\u{feff}')) else {
+        return (Vec::new(), Vec::new());
+    };
+    let normalize = |value: &str, strip_www: bool| {
+        let mut v = value
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if strip_www {
+            if let Some(rest) = v.strip_prefix("www.") {
+                v = rest.to_string();
+            }
+        }
+        v
+    };
+    let hosts = cfg
+        .policy
+        .trusted_mcp_hosts
+        .iter()
+        .map(|h| normalize(h, false))
+        .filter(|h| !h.is_empty())
+        .collect();
+    let servers = cfg
+        .policy
+        .trusted_mcp_servers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (hosts, servers)
 }
 
 /// Loads optional private local detection rules from `~/.config/frisk/rules.toml`.
