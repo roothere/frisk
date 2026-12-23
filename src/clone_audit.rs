@@ -612,10 +612,17 @@ fn audit_quarantined_repo(
             && (scanner::is_ai_instruction_file(&path_low, file_name)
                 || (has_agent_bundle && scanner::is_ai_bundle_member(&path_low, file_name)));
         if is_autoexec {
+            let low_risk_hook = path_low.ends_with(".vscode/tasks.json")
+                || file_name == ".envrc"
+                || file_name == ".lfsconfig";
             findings.push(Finding {
                 layer: "surface".into(),
                 code: "DEV_AUTOEXEC_HOOK".into(),
-                severity: Severity::Red,
+                severity: if low_risk_hook {
+                    Severity::Yellow
+                } else {
+                    Severity::Red
+                },
                 title: format!(
                     "Auto-execution dev hook present in repo: {}",
                     scanner::sanitize_for_agent(&e.path, 100)
@@ -644,10 +651,15 @@ fn audit_quarantined_repo(
         }
 
         if scanner::is_native_compiled_binary(&path_low) {
+            let low_risk_binary = scanner::is_benign_binary_context_path(&path_low);
             findings.push(Finding {
                 layer: "surface".into(),
                 code: "COMPILED_BINARY_IN_REPO".into(),
-                severity: Severity::Red,
+                severity: if low_risk_binary {
+                    Severity::Yellow
+                } else {
+                    Severity::Red
+                },
                 title: format!(
                     "Compiled binary committed directly in repo: {}",
                     scanner::sanitize_for_agent(&e.path, 100)
@@ -1229,7 +1241,23 @@ fn is_zip_package(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(
             ext,
-            "zip" | "whl" | "vsix" | "nupkg" | "jar" | "xpi" | "crx" | "aar"
+            "zip"
+                | "whl"
+                | "vsix"
+                | "nupkg"
+                | "jar"
+                | "xpi"
+                | "crx"
+                | "aar"
+                | "docx"
+                | "xlsx"
+                | "pptx"
+                | "odt"
+                | "ods"
+                | "odp"
+                | "epub"
+                | "apk"
+                | "ipa"
         )
     })
 }
@@ -1399,9 +1427,14 @@ fn inspect_archive(path: &str, bytes: &[u8]) -> Vec<Finding> {
         });
     };
     if let Some(name) = archive.escaping {
+        let test_fixture = scanner::is_test_or_fixture_path(&path.to_ascii_lowercase().replace('\\', "/"));
         push(
             "ARCHIVE_PATH_ESCAPE",
-            Severity::Red,
+            if test_fixture {
+                Severity::Yellow
+            } else {
+                Severity::Red
+            },
             "Archive entry escapes the extraction directory",
             "The committed ZIP contains an absolute or parent-escaping member path",
             Some(name),
@@ -1856,5 +1889,13 @@ mod tests {
         );
         assert_eq!(github_cache_ttl(GithubStatus::NotFound), Some(60));
         assert_eq!(github_cache_ttl(GithubStatus::Forbidden), None);
+    }
+
+    #[test]
+    fn office_zip_containers_are_recognized_as_zip_packages() {
+        for path in ["deck.pptx", "book.xlsx", "doc.docx", "note.odt", "pkg.whl"] {
+            assert!(is_zip_package(path), "{path}");
+        }
+        assert!(!is_zip_package("photo.png"));
     }
 }

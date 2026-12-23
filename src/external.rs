@@ -185,12 +185,18 @@ fn dependency_findings(
 ) -> Vec<Finding> {
     let mut hits = Vec::new();
     inspect_dependency_file(path, bytes, Some(&mut hits), packages);
+    let path_low = path.replace('\\', "/").to_ascii_lowercase();
+    let test_fixture = scanner::is_test_or_fixture_path(&path_low);
     let mut findings: Vec<Finding> = Vec::new();
     for (code, severity, title, detail, evidence) in hits {
         let finding = Finding {
             layer: "payload".into(),
             code: code.into(),
-            severity,
+            severity: if test_fixture && severity == Severity::Red {
+                Severity::Yellow
+            } else {
+                severity
+            },
             title,
             detail,
             file: Some(path.into()),
@@ -316,6 +322,15 @@ impl DependencyAudit<'_> {
         evidence: &str,
     ) {
         if let Some(hits) = self.hits.as_mut() {
+            // Lockfiles under tests/fixtures intentionally exercise hostile registry/URL cases.
+            let path_low = self.path.replace('\\', "/").to_ascii_lowercase();
+            let severity = if severity == Severity::Red
+                && scanner::is_test_or_fixture_path(&path_low)
+            {
+                Severity::Yellow
+            } else {
+                severity
+            };
             // Keep one example per finding code and retain the strongest severity.
             if let Some(previous) = hits.iter_mut().find(|h| h.0 == code) {
                 if previous.1 < severity {
@@ -369,12 +384,31 @@ impl DependencyAudit<'_> {
             );
             return Some(severity);
         }
+        if is_web_url(source) && extract_https_host(source).as_deref() == Some("codeload.github.com") {
+            self.hit(
+                "LOCKFILE_GIT_DEPENDENCY",
+                Severity::Yellow,
+                "Dependency resolves from a GitHub source tarball",
+                "GitHub codeload tarballs bypass npm registry verification but are commit-pinned source archives",
+                source,
+            );
+            return Some(Severity::Yellow);
+        }
         if is_web_url(source) && !is_trusted_npm_url(source) {
+            let sev = if integrity {
+                Severity::Yellow
+            } else {
+                Severity::Red
+            };
             self.hit(
                 "LOCKFILE_UNTRUSTED_URL",
-                Severity::Red,
-                "Dependency resolves from an untrusted tarball host",
-                "A custom tarball can substitute package contents under the expected package name",
+                sev,
+                "Dependency resolves from a non-default tarball host",
+                if integrity {
+                    "Custom tarball host with an integrity pin — review source"
+                } else {
+                    "A custom tarball can substitute package contents under the expected package name"
+                },
                 source,
             );
             if !integrity {
@@ -386,7 +420,7 @@ impl DependencyAudit<'_> {
                     source,
                 );
             }
-            return Some(Severity::Red);
+            return Some(sev);
         }
         None
     }
@@ -1379,6 +1413,31 @@ fn inspect_other_lockfile_urls(
                     None
                 };
 
+                let find_links_url = if let Some(rest) = low
+                    .strip_prefix("--find-links=")
+                    .or_else(|| low.strip_prefix("-f="))
+                {
+                    Some(rest.trim())
+                } else if low.starts_with("--find-links ")
+                    || low.starts_with("-f ")
+                {
+                    t.split_whitespace().nth(1)
+                } else {
+                    None
+                };
+                if let Some(url_tok) = find_links_url {
+                    if !is_trusted_pypi_url(url_tok) {
+                        hits.push((
+                            "LOCKFILE_UNTRUSTED_URL",
+                            Severity::Yellow,
+                            "requirements.txt adds a custom find-links source".into(),
+                            "Extra package find-links indexes are common for nightlies; review the source".into(),
+                            t.to_string(),
+                        ));
+                    }
+                    continue;
+                }
+
                 if let Some(url_tok) = index_url {
                     if !is_trusted_pypi_url(url_tok) {
                         hits.push((
@@ -1394,9 +1453,20 @@ fn inspect_other_lockfile_urls(
                     || low.contains("git+ssh://")
                     || low.contains("git://")
                 {
+                    let is_github = low.contains("github.com/")
+                        || low.contains("github.com:")
+                        || low.contains("@github.com");
                     hits.push((
-                        "LOCKFILE_UNTRUSTED_URL",
-                        Severity::Red,
+                        if is_github {
+                            "LOCKFILE_GIT_DEPENDENCY"
+                        } else {
+                            "LOCKFILE_UNTRUSTED_URL"
+                        },
+                        if is_github {
+                            Severity::Yellow
+                        } else {
+                            Severity::Red
+                        },
                         "requirements.txt installs package directly from git+ URL".into(),
                         "Direct git+ requirements run setup.py/build-backend from arbitrary repos"
                             .into(),
@@ -1405,10 +1475,16 @@ fn inspect_other_lockfile_urls(
                 } else if let Some(pos) = low.find("http://").or_else(|| low.find("https://")) {
                     let url_tok = t[pos..].split_whitespace().next().unwrap_or("");
                     if !is_trusted_pypi_url(url_tok) {
+                        let is_github = extract_https_host(url_tok)
+                            .is_some_and(|host| host == "github.com" || host.ends_with(".githubusercontent.com"));
                         hits.push((
                             "LOCKFILE_UNTRUSTED_URL",
-                            Severity::Red,
-                            "requirements.txt fetches package directly from untrusted HTTP(S) URL"
+                            if is_github {
+                                Severity::Yellow
+                            } else {
+                                Severity::Red
+                            },
+                            "requirements.txt fetches package directly from non-PyPI HTTP(S) URL"
                                 .into(),
                             "Direct URL wheel/tarball installs bypass PyPI checks".into(),
                             t.to_string(),
@@ -1469,11 +1545,25 @@ fn inspect_other_lockfile_urls(
                                             || (low.starts_with("https://")
                                                 && !is_trusted_pypi_url(s)))
                                     {
+                                        let direct_url = k == "url"
+                                            && extract_https_host(s).is_some_and(|host| {
+                                                host == "github.com"
+                                                    || host.ends_with(".githubusercontent.com")
+                                            });
                                         hits.push((
                                             "LOCKFILE_UNTRUSTED_URL",
-                                            Severity::Red,
+                                            if k == "url" {
+                                                Severity::Yellow
+                                            } else {
+                                                Severity::Red
+                                            },
                                             format!("{name} fetches package from non-PyPI URL/registry"),
-                                            "Untrusted Python registries or direct tarball URLs bypass PyPI checks".into(),
+                                            if direct_url {
+                                                "Direct GitHub release/archive URL with lockfile pinning — review source"
+                                            } else {
+                                                "Untrusted Python registries or direct tarball URLs bypass PyPI checks"
+                                            }
+                                            .into(),
                                             format!("{k} = {s}"),
                                         ));
                                     } else if k == "git" || low.starts_with("git+") {
@@ -2995,5 +3085,19 @@ __metadata:
             Some(&["MAL-2026-0001".to_string(), "GHSA-xxxx".to_string()][..])
         );
         assert!(load_osv_disk_cache(&path, now, 0).is_empty());
+    }
+
+    #[test]
+    fn lockfile_fixture_paths_and_github_codeload_are_downgraded() {
+        let codeload = b"lockfileVersion: '9.0'\npackages:\n  pkg@1.2.3:\n    resolution: {tarball: 'https://codeload.github.com/org/repo/tar.gz/abc'}\n";
+        let hits = detect_untrusted_lockfile_urls("pnpm-lock.yaml", codeload);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].0, "LOCKFILE_GIT_DEPENDENCY");
+        assert_eq!(hits[0].1, Severity::Yellow);
+
+        let fixture = br#"{"packages":{"node_modules/pkg":{"resolved":"https://evil.tld/trojan.tgz"}}}"#;
+        let findings = dependency_findings("tests/fixtures/package-lock.json", fixture, None);
+        assert!(!findings.is_empty());
+        assert!(findings.iter().all(|f| f.severity != Severity::Red), "{findings:?}");
     }
 }

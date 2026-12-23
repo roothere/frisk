@@ -149,7 +149,7 @@ fn inspect_member(
     budget.ensure_init();
     let vpath = format!("{}!/{}", container_path, name);
     let name_low = scanner::normalize_path_lower(name);
-    if name_low.ends_with('/') {
+    if name_low.ends_with('/') || name_low.ends_with(".class") || name_low.ends_with(".map") {
         return;
     }
     if depth < MAX_ARCHIVE_DEPTH && (looks_zip(data) || looks_gzip(data) || looks_tar(data)) {
@@ -174,12 +174,17 @@ fn inspect_member(
         || (office_container
             && (is_native_binary_ext(&name_low) || looks_native_binary(data)));
     if executable_ext || (looks_native_binary(data) && !library_ext) {
+        let in_low_risk_path = scanner::is_benign_binary_context_path(&scanner::normalize_path_lower(&vpath));
         push_finding_dedup(
             findings,
             Finding {
                 layer: "surface".into(),
                 code: "COMPILED_BINARY_IN_REPO".into(),
-                severity: Severity::Red,
+                severity: if in_low_risk_path {
+                    Severity::Yellow
+                } else {
+                    Severity::Red
+                },
                 title: format!(
                     "Compiled binary inside archive: {}",
                     scanner::sanitize_for_agent(&vpath, 100)
@@ -267,7 +272,6 @@ fn looks_native_binary(bytes: &[u8]) -> bool {
         || bytes.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
         || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
         || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
-        || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
 }
 
 fn is_media_ext(name_low: &str) -> bool {
