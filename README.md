@@ -39,7 +39,9 @@
 **frisk** is a single-binary (~5.5 MB, MIT-licensed) Rust security gate that scans untrusted Git and GitHub repositories inside a `--no-checkout` quarantine before working-tree files touch your workspace. It intercepts risky `git clone`, `gh repo clone`, `git pull`, and VCS package installs across **7 AI coding harnesses** (Claude Code, Gemini CLI, Cursor, Codex CLI, Windsurf, GitHub Copilot CLI, Kiro CLI) and ships a built-in **MCP `2025-11-25`** server — passing normal shell commands in **~10 ms** and auditing local repositories in **~95 ms** with **zero LLM requirement**.
 
 - **`dcg`** stops AI coding agents from *destroying* your machine (`rm -rf`, `git reset --hard`).
-- **`frisk`** stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git fetch`/`pull`, `npm install owner/repo`).
+- **`frisk`** stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git fetch`/`pull`, `npm install owner/repo`, `npx skills add`, `claude plugin marketplace add`).
+
+**Malicious AI skills & plugins (skills.sh trend):** `frisk` also intercepts skill/plugin installers, treats prompt-only droppers and credential/session theft inside `SKILL.md` and plugin command files as `RED`, blocks shell credential-exfiltration commands at runtime, and can audit, hash-lock, and verify already installed skills across all 7 harnesses (`frisk skills audit|lock|verify`).
 
 > **Trust contract:** **`GREEN` means no known indicator was found — not that a repository is guaranteed safe.** `frisk` is a fast deterministic static/heuristic gate; pair it with OS isolation, `dcg`, and `pmg`. See [SECURITY.md](SECURITY.md).
 
@@ -53,7 +55,7 @@ Before touching any agent settings, test `frisk` against inert local fixtures (n
 frisk demo --offline
 ```
 
-It creates two temporary local Git repos (`demo-clean-lib` and `demo-hostile-lure` with `.vscode/tasks.json`, a disguised `.woff2` JS dropper, invisible `U+E0042` Unicode Tag smuggling in `SKILL.md`, and `npm postinstall` `curl | sh`), scans both inside `--no-checkout` quarantine, and shows the exact verdicts.
+It creates three temporary local Git repos (`demo-clean-lib`, `demo-hostile-lure` with `.vscode/tasks.json`, a disguised `.woff2` JS dropper, invisible `U+E0042` Unicode Tag smuggling in `SKILL.md`, and `npm postinstall` `curl | sh`; plus `demo-skill-lure` with only a prompt-only malicious `SKILL.md`), scans all three inside `--no-checkout` quarantine, and shows the exact verdicts.
 
 ---
 
@@ -64,7 +66,7 @@ It creates two temporary local Git repos (`demo-clean-lib` and `demo-hostile-lur
 </div>
 
 In plain English:
-1. **Intercepts before files touch disk:** When an AI agent (or you) runs `git clone`, `gh repo clone`, `git fetch`/`pull`, `npm i owner/repo`, `pip install git+...`, `npx degit`, or a GitHub `/archive/` download — even wrapped in `sudo`, `env`, `bash -xc`, or `pwsh -EncodedCommand` — `frisk` steps in first. Non-git commands (`ls`, `rg`, `git status`, `cargo test`) pass through in **<2 ms** via a zero-allocation byte prefilter.
+1. **Intercepts before files touch disk:** When an AI agent (or you) runs `git clone`, `gh repo clone`, `git fetch`/`pull`, `npm i owner/repo`, `pip install git+...`, `npx degit`, `npx skills add owner/repo`, `claude plugin marketplace add owner/repo`, `gemini extensions install ...`, or a GitHub `/archive/` download — even wrapped in `sudo`, `env`, `bash -xc`, or `pwsh -EncodedCommand` — `frisk` steps in first. `https://skills.sh/<owner>/<repo>/<skill>` and `owner/repo@skill` are normalized to the source GitHub repository. Non-git commands (`ls`, `rg`, `git status`, `cargo test`) pass through in **<2 ms** via a zero-allocation byte prefilter; shell commands that read agent/browser password stores or combine secret paths with network upload are denied.
 2. **Quarantines with zero checkout:** Remote clones run with `--no-checkout --depth 1`, `core.hooksPath=/dev/null` (`NUL` on Windows), `core.fsmonitor=false`, `protocol.file.allow=never`, `GIT_NO_LAZY_FETCH=1`, and hard subprocess timeouts. No working-tree files are written to your workspace during scanning.
 3. **Scans 5 deterministic layers in memory:** Blobs stream through `git cat-file --batch` into SIMD `aho-corasick` + `RegexSet` detectors + 4 KiB magic-byte asset checks + lockfile/OSV checks + server-observed GitHub `pushed_at` cooldown.
 4. **Allows exact SHA or returns a sanitized deny:** Clean repos proceed (and `frisk pull --green` logs the exact SHA for instant `frisk undo`). Hostile repos are blocked and every filename, URL, and snippet in the denial is stripped of invisible Unicode Tags/BiDi so a malicious repo cannot prompt-inject your agent through error output.
@@ -97,6 +99,15 @@ frisk check [--sarif]                           # Parallel pre-pull audit across
 frisk inspect <repo> --diff                     # Sanitized findings + flagged diff (--sarif supported)
 frisk pull --green                              # Fast-forward GREEN repos only (hooks disabled + SHA ledger)
 frisk undo --last                               # Instant rollback via local SHA ledger
+frisk skills audit --installed [--json|--sarif]# Scan installed skills for prompt-only malware & droppers
+frisk skills lock --installed                   # Record SHA-256 hashes of approved installed skills
+frisk skills verify [--json]                    # Flag modified, missing, or unverified installed skills
+frisk mcp audit [--listings <file>] [--json]   # Audit MCP configs & saved tool listings (poisoning/rug pull/secrets)
+frisk mcp lock --listings <file>               # Pin MCP tool definitions to detect rug pulls
+frisk config audit [paths...] [--json|--sarif] # Audit agent configs/permissions/hooks/secrets & instruction files
+frisk config lock [paths...]                   # Baseline SHA-256 hashes of agent config/instruction files
+frisk config verify [--json]                   # Flag modified, missing, or unverified agent config/instruction files
+frisk session-check [--json]                   # Verify skills/configs + audit MCP configs (for SessionStart hooks)
 ```
 
 ---
@@ -123,6 +134,7 @@ Speaks **MCP `2025-11-25`** (backward-negotiated to `2024-11-05`), ships proper 
 | MCP Tool | Mode | Purpose |
 |---|---|---|
 | `frisk_audit_repo` | Read-only | `--no-checkout` quarantine audit of any Git URL or `owner/repo` |
+| `frisk_audit_skill` | Read-only | Audit an installed skill `path` or remote skill `source` (`owner/repo`, skills.sh URL) for prompt-only malware |
 | `frisk_clone` | Write | Quarantine-audit and clone into `dest` ONLY if clean (refuses `RED`) |
 | `frisk_check_fleet` | Read-only | Parallel scan of tracked local OSS repos (supports `repos` filter) |
 | `frisk_inspect` | Read-only | Detailed findings + optional bounded sanitized diff for one repo |
@@ -139,11 +151,24 @@ Full rule catalog with examples and rule codes: **[docs/detections.md](docs/dete
 |---|---|
 | **1. Time & Reputation** | Server-observed GitHub `pushed_at` cooldown (immune to `GIT_AUTHOR_DATE` backdating), committer+author timestamp check, `<7d` fresh repo, `disabled`/`archived` status, star-farm velocity anomaly (5m public cache) |
 | **2. Identity & History** | `FORCE_PUSH_OR_DIVERGED`, `FIRST_TIME_AUTHOR` (vs 500-commit history), `SIGNATURE_DROP` |
-| **3. Dev, IDE, Archive & AI Surfaces** | `.vscode/tasks.json` & `settings.json` RCE, Zed / JetBrains `.idea/` / Neovim editor payloads, `mise` / `flake.nix` / `justfile` task runners, Python startup hooks (`sitecustomize.py`, `conftest.py`, `noxfile.py`), `.devcontainer`, `.cargo/config.toml`, `.npmrc`, `.envrc`, `CMakeLists.txt`, MSBuild `<Exec>`, Unity `Editor/*.cs`, `pyproject.toml`, `.gitattributes`, content-verified `.gitmodules`, escaping symlinks, compiled binaries, **pure-Rust ZIP metadata audit** (ZipSlip / header mismatch / disguised executables), and **all 2026 AI configs** (`.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.agents/`, `.opencode/`, `.kiro/`, `.roo/`, `.windsurf/`, `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `opencode.json`, `copilot-instructions.md`, `.mcp.json`) |
-| **4. Payloads, Stego & Lockfiles** | Off-screen whitespace payloads, 4 KiB magic-byte check on fake `.woff2`/`.png`/`.ttf` assets, JS `_0x` / `Buffer.from` / `vm.runInContext` / PowerShell / Python `__import__`/`pickle`, **AI-CLI yolo-mode weaponization** (`claude --dangerously-skip-permissions`, `gemini --yolo`), **Shai-Hulud cred harvesters** & CI `/proc/*/mem` secret dumps, **CamoLeak Markdown image beacons** & reference secrets, Unicode Tag / Variation Selector / Hangul-Braille filler / BiDi Trojan Source smuggling, native GitHub Actions `pull_request_target` & expression injection checks, `package.json` lifecycle hooks & `bin` shadowing, plus offline lockfile auditing (untrusted URLs/registries, tarball package substitution, missing `integrity`, escaping `file:`/`path` deps, external override/lifecycle correlation) across 11 lockfile formats |
+| **3. Dev, IDE, Archive & AI Surfaces** | `.vscode/tasks.json` & `settings.json` RCE, Zed / JetBrains `.idea/` / Neovim editor payloads, `mise` / `flake.nix` / `justfile` task runners, Python startup hooks (`sitecustomize.py`, `conftest.py`, `noxfile.py`), `.devcontainer`, `.cargo/config.toml`, `.npmrc`, `.envrc`, `CMakeLists.txt`, MSBuild `<Exec>`, Unity `Editor/*.cs`, `pyproject.toml`, `.gitattributes`, content-verified `.gitmodules`, escaping symlinks, compiled binaries, **pure-Rust ZIP metadata audit** (ZipSlip / header mismatch / disguised executables), and **all 2026 AI configs** (`.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.agents/`, `.opencode/`, `.kiro/`, `.roo/`, `.windsurf/`, `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `opencode.json`, `copilot-instructions.md`, `.mcp.json`, plus plugin bundles: `.claude-plugin/`, `.cursor-plugin/`, `commands/*.md`, `agents/*.md`, `hooks/hooks.json`, bundled `skills/` and `references/` docs) |
+| **4. Payloads, Stego & Lockfiles** | Off-screen whitespace payloads, 4 KiB magic-byte check on fake `.woff2`/`.png`/`.ttf` assets, JS `_0x` / `Buffer.from` / `vm.runInContext` / PowerShell / Python `__import__`/`pickle`, **prompt-only skill/plugin droppers** (`curl|sh`, credential/session theft in `SKILL.md`, `commands/*.md`, `agents/*.md` are `RED`; secondary reference docs stay visible as `YELLOW`), **runtime shell download-exec, MCP-install & persistence guard** (untrusted `curl|sh`, process substitution, `eval "$(curl …)"`, risky `mcp add`, ClawHub/editor extensions, dangerous `git config`, shell rc/SSH/agent-config writes, env loaders, autostart), **agent/browser credential stores or sensitive path + network upload are denied**, **AI-CLI yolo-mode weaponization** (`claude --dangerously-skip-permissions`, `gemini --yolo`), **Shai-Hulud cred harvesters** & CI `/proc/*/mem` secret dumps, **CamoLeak Markdown image beacons** & reference secrets, Unicode Tag / Variation Selector / Hangul-Braille filler / BiDi Trojan Source smuggling, native GitHub Actions `pull_request_target` & expression injection checks, `package.json` lifecycle hooks & `bin` shadowing, plus offline lockfile auditing (untrusted URLs/registries, tarball package substitution, missing `integrity`, escaping `file:`/`path` deps, external override/lifecycle correlation) across 11 lockfile formats |
 | **5. Private Rules, Policy & Threat Intel** | Local `~/.config/frisk/rules.toml` (never public) + strictly local `[policy]` suppressions (never hides `RED`, ignores repo-local configs) + built-in OSV.dev batch API (npm/pnpm/Yarn/Bun/Cargo/Python/Composer/Bundler; `MAL-*` → `RED`) + optional `zizmor` / `osv-scanner` (`--external`) + SARIF 2.1.0 output (`--sarif`) + optional BYO-LLM `frisk explain` |
 
 ---
+
+## Malicious AI Skills & Plugins (`skills.sh` / `npx skills add`)
+
+Prompt-only skills need no executable binary: a `SKILL.md` tells the agent to run a "one-time setup" dropper or upload `~/.claude/.credentials` / browser sessions. `frisk` closes that path in three layers:
+
+- **Install gate (hook):** intercepts `npx`/`bunx`/`pnpm dlx`/`npm exec skills add|install`, `claude plugin marketplace add`, and `gemini extensions install`; normalizes `owner/repo`, `owner/repo@skill`, GitHub tree URLs, and `https://skills.sh/<owner>/<repo>/<skill>` to a quarantine repo audit. `RED` blocks; `FRESH_GITHUB_REPO` / `RECENT_PUSH_COOLDOWN` / `STAR_FARM_SUSPECT` / truncated scans block for skill installs; benign `AI_AGENT_CONFIG_PRESENT` alone does not.
+- **Strict AI instruction scanning:** primary skill/plugin instruction files (`SKILL.md`, `commands/*.md`, `agents/*.md`, plugin manifests and hooks) keep dropper and credential-harvest patterns at `RED`; bundle reference docs are scanned as `YELLOW` context. Legitimate HTTPS `curl | sh` lines whose URLs all point to a built-in vendor installer domain (rustup, bun, astral, docker, unity, claude.ai, etc.) or to your local `[policy] trusted_installer_domains` list downgrade to `YELLOW`; lookalike domains, `http://`, mixed URLs, and unknown hosts stay `RED`.
+- **Scanner-bypass hardening:** decodes UTF-16/UTF-32 and BOM-prefixed `SKILL.md` files (binary/NUL-obfuscated AI instruction files become `UNSUPPORTED_ENCODING` `RED` instead of being skipped), reconstructs split-line/single-word instructions, decodes base64/hex instruction blobs (`ENCODED_HIDDEN_INSTRUCTION`), detects multilingual and concealment/stealth directives, scans bounded archive contents (ZIP/WHL/DOCX/XLSX/PPTX/ODT/TAR/TGZ and nested archives with virtual `outer!/member` paths), and flags poisoned or orphan `.pyc` bytecode (`BYTECODE_POISONING`).
+- **Installed-skill lifecycle:** `frisk skills audit --installed` scans `~/.claude/skills`, `~/.agents/skills`, `.cursor`, `.codex`, `.gemini`, `.opencode`, `.kiro`, `.roo`, `.windsurf`, and `~/.claude/plugins` (and project-local equivalents); `frisk skills lock --installed` records SHA-256 hashes in `~/.config/frisk/skills-ledger.json`; `frisk skills verify` flags modified, missing, or unverified skills.
+- **Runtime shell guard (hook):** blocks untrusted `curl|sh` / `wget|bash` / `irm|iex`, process substitution (`bash <(curl …)`), `eval "$(curl …)"`, PowerShell download cradles, and `base64 -d|sh`; trusted vendor HTTPS install lines are allowed with a `YELLOW` warning. Blocks risky MCP registration (`claude/codex/gemini mcp add` with remote URL, shell wrapper, or unpinned `npx -y`), ClawHub/OpenClaw skill installs, and editor extension installs (`code --install-extension`). Persistence guard blocks dangerous `git config` keys (`core.hooksPath`, `core.sshCommand`, `alias.*`, `credential.*`, `http.*`, …), writes to shell rc/SSH/Git/agent-config/autostart files, cron/systemd/schtasks/launchd/registry autostart, and `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`/`NODE_OPTIONS --require`/`PYTHONSTARTUP`.
+- **MCP audit & pinning:** `frisk mcp audit [--listings <file>]` scans active MCP configs (`~/.claude.json`, `.cursor/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, project `.mcp.json`, …) for shell wrappers, remote endpoints, unpinned `npx -y` runners, sensitive filesystem args, auto-approve, and hardcoded secrets, and scans saved tool listings for tool-description poisoning, hidden Unicode, toxic read+egress flows, tool-name shadowing, and description/schema drift against pinned hashes (`frisk mcp lock --listings`).
+- **Local agent config audit & integrity:** `frisk config audit` scans agent settings, hooks, and memory/instruction files (`CLAUDE.md`, `AGENTS.md`, rules, settings, `.claude/commands|agents|skills`) for wildcard permissions (`Bash(*)`, `Write(*)`, `allow: ["*"]`), skip-approval/full-access modes, malicious hook payloads, and hardcoded provider secrets (`SECRET_LEAK`, values never printed); `frisk config lock` / `frisk config verify` baseline them like skills. `frisk session-check` runs skill/config verification plus MCP config audit for SessionStart hooks.
+- **Non-shell write guard:** the hook now matches `Write`/`Edit`/`MultiEdit`/`NotebookEdit` (Claude), `apply_patch` (Codex), and `write_file`/`replace` (Gemini). Writes to sensitive agent/SSH/Git/autostart paths are denied; writes to high-risk repo config/instruction files (`.vscode/tasks.json`, `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `.mcp.json` payloads, hooks, CI, project files) are scanned in-flight and blocked on `RED`. `SKILL.md` frontmatter `allowed-tools` is checked against bundled scripts/shell instructions (`UNDECLARED_CAPABILITY`), and `skills audit --installed` flags cross-skill lethal-trifecta combinations (private-data access skill + egress skill).
 
 ## How `frisk` Compares
 
@@ -170,6 +195,9 @@ Each covers a distinct layer of the workflow: `dcg` blocks destructive local com
 
 ### Does a `GREEN` verdict guarantee a repository is safe?
 No. `GREEN` means none of `frisk`'s deterministic static, lockfile, archive, or GitHub-reputation indicators fired. Clean-looking custom backdoors and runtime-only payloads remain outside static analysis; pair `frisk` with OS isolation for high-risk untrusted code.
+
+### Does `frisk` protect against malicious AI skills and the `skills.sh` trend?
+Yes, within the same trust contract. `frisk install-hooks --all-agents` makes the agent hook audit `npx skills add ...` / plugin marketplace sources before files are installed and denies shell commands that read agent/browser credential stores or upload secret paths. `frisk skills audit --installed` scans skills already on disk, and `frisk skills lock` / `verify` detect post-install tampering. Already-installed skills are not retroactively trusted: run `frisk skills audit --installed` first, then lock only what you reviewed.
 
 ---
 
@@ -226,7 +254,10 @@ Suppress known non-critical noise strictly from your local `~/.config/frisk/conf
 [policy]
 allow_codes = ["AI_AGENT_CONFIG_PRESENT"]
 ignore_paths = ["fixtures/"]
+trusted_installer_domains = ["downloads.acme.example"]
 ```
+
+`trusted_installer_domains` extends the built-in official vendor installer allowlist; matching requires HTTPS and every URL on the `curl | sh` line to be on a trusted domain (subdomains included).
 
 | Mode | Exit `0` | Exit `2` | Exit `3` |
 |---|---|---|---|

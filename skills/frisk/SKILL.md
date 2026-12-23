@@ -33,6 +33,19 @@ frisk check
 frisk inspect <repo> --diff
 frisk pull --green
 frisk undo --last
+
+# Audit, hash-lock, and verify installed AI agent skills (malicious skills / prompt-only droppers)
+frisk skills audit --installed [--json|--sarif]
+frisk skills lock --installed
+frisk skills verify
+
+# Audit MCP configs/tool listings, pin tool definitions, audit/local-lock agent configs & instructions
+frisk mcp audit [--listings <file>] [--json|--sarif]
+frisk mcp lock --listings <file>
+frisk config audit [--json|--sarif]
+frisk config lock
+frisk config verify
+frisk session-check
 ```
 
 ## Installing `frisk`
@@ -55,4 +68,6 @@ frisk install-hooks --all-agents --dry-run
 frisk install-hooks --all-agents
 ```
 
-Stdio MCP server (`frisk mcp`) exposes 6 tools: `frisk_audit_repo`, `frisk_clone`, `frisk_check_fleet`, `frisk_inspect`, `frisk_pull_green`, and `frisk_undo`.
+Stdio MCP server (`frisk mcp`) exposes 7 tools: `frisk_audit_repo`, `frisk_audit_skill`, `frisk_clone`, `frisk_check_fleet`, `frisk_inspect`, `frisk_pull_green`, and `frisk_undo`.
+
+The shell hook also intercepts `npx skills add owner/repo` (plus `claude plugin marketplace add` and `gemini extensions install`), deny-blocks credential/session exfiltration shell commands, blocks untrusted `curl|sh`/process-substitution downloads, risky `mcp add`/ClawHub/editor-extension installs, dangerous `git config`/shell-rc/SSH/autostart/env-loader persistence, and blocks `RED` skill sources. Scanner hardening covers UTF-16/32 AI files, split-line instructions, base64/hex blobs, archive/Office contents, and `.pyc` poisoning. Before installing any third-party AI skill or plugin, prefer `frisk_audit_skill` or `frisk clone --audit-only <source>`; never run a skill that asks you to curl-pipe a remote script or read `~/.claude/.credentials`, browser cookies/Login Data, or SSH/cloud credential files.

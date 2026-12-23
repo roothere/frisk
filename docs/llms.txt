@@ -1,6 +1,6 @@
 # frisk
 
-> Pre-clone Git quarantine, shell hooks for 7 AI coding harnesses, and built-in MCP 2025-11-25 server in a single ~5.5 MB MIT-licensed Rust binary.
+> Pre-clone Git quarantine, shell hooks for 7 AI coding harnesses (now including `npx skills add` / plugin install interception and credential-exfiltration blocking), `frisk skills audit|lock|verify` for malicious AI skills, and built-in MCP 2025-11-25 server in a single ~5.5 MB MIT-licensed Rust binary.
 
 ## Documentation & Guides
 
@@ -12,7 +12,7 @@
 
 ## Repository & Machine-Readable Specs
 
-- [GitHub Repository](https://github.com/roothere/frisk): Source code, 87 tests, and 6-platform attested binaries.
+- [GitHub Repository](https://github.com/roothere/frisk): Source code, 108 tests, and 6-platform attested binaries.
 - [Full Agent Spec (llms.txt)](https://raw.githubusercontent.com/roothere/frisk/main/llms.txt): Exact CLI flags, exit codes, hook JSON shapes, and MCP tool schemas.
 - [Detection Catalog Markdown](https://raw.githubusercontent.com/roothere/frisk/main/docs/detections.md): Raw Markdown rule reference.
 - [Security Policy & Threat Model](https://github.com/roothere/frisk/blob/main/SECURITY.md): Honest trust contract and network egress list.

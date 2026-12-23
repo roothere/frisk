@@ -1,4 +1,6 @@
+pub mod agent_config;
 pub mod ai;
+pub mod artifacts;
 pub mod clone_audit;
 pub mod config;
 pub mod external;
@@ -7,6 +9,8 @@ pub mod git;
 pub mod hook;
 pub mod ledger;
 pub mod mcp;
+pub mod mcp_audit;
 pub mod output;
 mod process;
 pub mod scanner;
+pub mod skills;

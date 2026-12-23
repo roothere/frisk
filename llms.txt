@@ -37,6 +37,20 @@ frisk pull --green [--dry-run]
 # Roll back previous pull via SHA ledger
 frisk undo --last
 frisk undo <repo>
+
+# Audit, hash-lock, and verify installed AI agent skills (prompt-only malware, droppers, tampering)
+frisk skills audit --installed [--json | --sarif]
+frisk skills audit <skill-dir-or-SKILL.md>...
+frisk skills lock --installed
+frisk skills verify [--json]
+
+# Audit MCP configs + saved tool listings, pin tool definitions, audit/local-lock agent configs
+frisk mcp audit [--config <path>]... [--listings <file-or-dir>]... [--json | --sarif]
+frisk mcp lock --listings <file-or-dir>
+frisk config audit [paths...] [--json | --sarif]
+frisk config lock [paths...]
+frisk config verify [--json]
+frisk session-check [--json]
 ```
 
 ## CLI Exit Codes
@@ -61,12 +75,13 @@ Completed `RED` audits return `isError: false` with `"risk": "red"` in the JSON 
 ```
 
 ### MCP Tools & Annotations
-1. `frisk_audit_repo` (`readOnlyHint: true`): `{ "url": string, "check_github_meta"?: bool, "full"?: bool }`
-2. `frisk_clone` (`readOnlyHint: false, destructiveHint: false`): `{ "url": string, "dest": string, "allow_yellow"?: bool, "check_github_meta"?: bool, "full"?: bool }`
-3. `frisk_check_fleet` (`readOnlyHint: true`): `{ "roots"?: string[], "repos"?: string[], "no_fetch"?: bool, "cooldown_hours"?: int, "full"?: bool }`
-4. `frisk_inspect` (`readOnlyHint: true`): `{ "repo": string, "no_fetch"?: bool, "include_diff"?: bool, "full"?: bool }`
-5. `frisk_pull_green` (`destructiveHint: true`): `{ "repos"?: string[], "allow_yellow"?: bool, "dry_run"?: bool }`
-6. `frisk_undo` (`destructiveHint: true`): `{ "repo"?: string }`
+1. `frisk_audit_repo` (`readOnlyHint: true`): `{ "url": string, "check_github_meta"?: bool, "full"?: bool }` — supports GitHub/Git URLs, `owner/repo`, and `https://skills.sh/<owner>/<repo>/<skill>`.
+2. `frisk_audit_skill` (`readOnlyHint: true`): `{ "source"?: string, "path"?: string, "check_github_meta"?: bool, "full"?: bool }` — exactly one of `source` (remote skill repo/URL) or `path` (local skill directory / `SKILL.md`).
+3. `frisk_clone` (`readOnlyHint: false, destructiveHint: false`): `{ "url": string, "dest": string, "allow_yellow"?: bool, "check_github_meta"?: bool, "full"?: bool }`
+4. `frisk_check_fleet` (`readOnlyHint: true`): `{ "roots"?: string[], "repos"?: string[], "no_fetch"?: bool, "cooldown_hours"?: int, "full"?: bool }`
+5. `frisk_inspect` (`readOnlyHint: true`): `{ "repo": string, "no_fetch"?: bool, "include_diff"?: bool, "full"?: bool }`
+6. `frisk_pull_green` (`destructiveHint: true`): `{ "repos"?: string[], "allow_yellow"?: bool, "dry_run"?: bool }`
+7. `frisk_undo` (`destructiveHint: true`): `{ "repo"?: string }`
 
 ## Agent Shell Hooks (`frisk hook` / `frisk install-hooks`)
 Native installers for 7 harnesses:
@@ -82,12 +97,19 @@ frisk install-hooks --all-agents [--strict] [--dry-run]
 ```
 
 ### Hook Stdin/Stdout Contract
-- Reads tool-call JSON on `stdin`. Non-git commands exit `0` with empty stdout in <2ms via raw-byte bitmask prefilter.
+- Reads tool-call JSON on `stdin`. Commands without trigger bytes exit `0` with empty stdout in <2ms via raw-byte bitmask prefilter.
 - Supports `--harness auto|claude|gemini|cursor|codex|windsurf|copilot|kiro` (`auto` is default and detects the harness from payload keys).
 - When blocked, prints harness-specific deny JSON to `stdout` (or exit `2` on Windsurf) with prompt-injection-sanitized details.
+- Intercepts `git clone`/`gh repo clone`/pull/package-Git/archives AND AI skill/plugin installers: `npx|bunx|pnpm dlx|npm exec skills add|install`, direct `skills add`, `claude plugin marketplace add`, `gemini extensions install`. Skill sources (`owner/repo@skill`, GitHub tree URLs, `https://skills.sh/...`) are normalized to the GitHub repo and quarantine-audited; `AI_AGENT_CONFIG_PRESENT` alone is expected and not blocked, while `RED`, reputation `YELLOW`, and incomplete scans block.
+- Denies shell credential-exfiltration commands: references to AI-agent/browser password or session stores (`.claude/.credentials`, `.codex/auth.json`, `.gemini/oauth_creds.json`, browser Login Data/Cookies/`logins.json`/`key4.db`/keychain) are always blocked; SSH/AWS/GH/npm/netrc/kube/docker/`.env` paths are blocked when combined with a network upload in the same command (including `curl -d/-F/-T`, `scp`/`rsync` of the secret, `nc`, PowerShell upload, Python/Node POST, or command substitution).
+- Primary AI instruction files (`SKILL.md`, `commands/*.md`, `agents/*.md`, plugin manifests/hooks) keep `PIPE_TO_SHELL_DROPPER` and `CREDENTIAL_HARVEST` at `RED`; secondary bundle reference docs report them as `YELLOW`. Legitimate HTTPS `curl|sh` lines whose URLs all point to built-in vendor domains or `[policy] trusted_installer_domains` downgrade to `YELLOW`.
+- Scanner-bypass hardening: UTF-16/32 decoding (`UNSUPPORTED_ENCODING` RED for binary AI files), split-line reconstruction, base64/hex decode (`ENCODED_HIDDEN_INSTRUCTION`), multilingual/concealment phrasing, bounded archive/Office/TAR/nested content scanning (`outer!/member` virtual paths), and `.pyc` poisoning (`BYTECODE_POISONING`).
+- Runtime shell guard: blocks untrusted `curl|sh`/`wget|bash`/`irm|iex`, process substitution, `eval "$(curl …)"`, PowerShell download cradles, `base64 -d|sh` (trusted vendor HTTPS lines allowed with YELLOW warning or blocked under `--strict`); blocks risky `claude/codex/gemini mcp add` (remote URL / shell wrapper / unpinned `npx -y`), ClawHub/OpenClaw installs, `code --install-extension`; blocks dangerous `git config` keys, writes to shell rc / SSH / Git / agent-config / autostart paths, cron/systemd/schtasks/launchd/registry autostart, and `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`/`NODE_OPTIONS --require`/`PYTHONSTARTUP`.
+- Write/patch guard: non-shell `Write`/`Edit`/`MultiEdit`/`NotebookEdit` (Claude), `apply_patch` (Codex), `write_file`/`replace` (Gemini) payloads — writes to sensitive agent/SSH/Git/autostart config paths are denied; high-risk repository config/instruction files (`.vscode/tasks.json`, `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, hooks, CI, project files) are content-scanned and blocked on RED.
+- MCP/config audit: `frisk mcp audit` flags `MCP_SHELL_SERVER`, `MCP_REMOTE_SERVER`, `MCP_UNPINNED_RUNNER`, `MCP_SENSITIVE_FILE_ARG`, `MCP_AUTO_APPROVE`, `MCP_HARDCODED_SECRET`, plus listing checks `MCP_TOOL_POISONING`, `MCP_TOXIC_FLOW`, `MCP_TOOL_NAME_SHADOWING`, `MCP_TOOL_RUG_PULL` (`frisk mcp lock --listings`). `frisk config audit` flags `AGENT_DANGEROUS_PERMISSION`, `AGENT_PERMISSION_WILDCARD`, `AGENT_AUTO_APPROVE`, `SECRET_LEAK` (values omitted) in agent settings/memory/instruction files; `frisk config lock|verify` baseline them; `frisk session-check` verifies skills+config and audits MCP configs. Skills also flag `UNDECLARED_CAPABILITY` (`allowed-tools` vs bundled scripts/shell) and cross-skill lethal-trifecta warnings.
 
 ## Local Policy Suppressions
-Optional `[policy]` in local `~/.config/frisk/config.toml` supports `allow_codes` and `ignore_paths` for non-critical findings. Repo-local configs and `.friskignore` are ignored, `RED` findings and incomplete-scan warnings can never be suppressed, and SARIF output records suppressions in `friskPolicySuppressions`.
+Optional `[policy]` in local `~/.config/frisk/config.toml` supports `allow_codes` and `ignore_paths` for non-critical findings, plus `trusted_installer_domains` to extend the built-in vendor allowlist (rustup.rs, bun.sh, astral.sh, get.docker.com, unity.com, claude.ai, …) for HTTPS `curl | sh` lines (all URLs on the line must match a trusted domain; trusted vendor installers report `PIPE_TO_SHELL_DROPPER` as `YELLOW`, not `RED`). Repo-local configs and `.friskignore` are ignored, `RED` findings and incomplete-scan warnings can never be suppressed, and SARIF output records suppressions in `friskPolicySuppressions`.
 
 ## Docs
 - Full README: README.md

@@ -139,6 +139,14 @@ fn prefilters() -> &'static Prefilters {
                 "login data",
                 "cryptunprotectdata",
                 "find-generic-password",
+                "dump-keychain",
+                ".codex/auth.json",
+                "oauth_creds",
+                "cookies.sqlite",
+                "logins.json",
+                "key4.db",
+                "/cookies",
+                "user data",
                 "webhooks/",
                 "api.telegram.org",
                 "webhook.site",
@@ -197,7 +205,7 @@ fn universal_regex_set() -> &'static ByteRegexSet {
         let obfuscated_exec = r"(?i-u)(?:\beval\s*\(\s*(?:atob|Buffer\.from|unescape|decodeURIComponent)\b|\bexec\s*\(\s*(?:base64\.b64decode|codecs\.decode|zlib\.decompress)\b|\bnew\s+Function\s*\(\s*(?:atob|Buffer\.from)\b|\b(?:base64\s+-d|base64\s+--decode)\b[^|\n]{0,120}\|\s*(?:sh|bash|python3?|node)\b)";
         let from_char_code = r"(?-u)String\.fromCharCode\s*\(\s*(?:\d+\s*,\s*){7,}\d+\s*\)";
         let reverse_shell = r"(?i-u)(?:/dev/tcp/\d{1,3}(?:\.\d{1,3}){3}/\d+|\bbash\s+-i\s+>&|\bnc(?:at)?\b[^\n]{0,80}\s+-e\s+(?:/bin/)?(?:sh|bash|cmd)|\bpty\.spawn\s*\(\s*['\x22](?:/bin/)?(?:sh|bash))";
-        let cred_harvest = r"(?i-u)(?:~/\.ssh/|/\.ssh/id_(?:rsa|ed25519)|~/\.aws/credentials|~/\.gnupg/|~/\.npmrc\b|~/\.config/gh/|~/\.git-credentials\b|~/\.netrc\b|~/\.kube/config\b|~/\.docker/config\.json\b|\.claude/\.credentials|\btrufflehog\b|/etc/shadow\b|Chrome[/\\]User Data[/\\].*Login Data|CryptUnprotectData\b|security\s+find-generic-password\b)";
+        let cred_harvest = r"(?i-u)(?:~/\.ssh/|/\.ssh/id_(?:rsa|ed25519)|~/\.aws/credentials|~/\.gnupg/|~/\.npmrc\b|~/\.config/gh/|~/\.git-credentials\b|~/\.netrc\b|~/\.kube/config\b|~/\.docker/config\.json\b|\.claude/\.credentials|\.codex/auth\.json|\.gemini/oauth_creds\.json|(?:\.config|\.local/share)/opencode/auth\.json|\btrufflehog\b|/etc/shadow\b|\bLogin Data\b|Chrome[/\\]User Data[/\\][^\n]{0,120}(?:Cookies|Login Data|Local State)|(?:Network|Library)[/\\]Cookies\b|cookies\.sqlite\b|logins\.json\b|key4\.db\b|\bsecurity\s+(?:find-generic-password|dump-keychain)\b|\bCryptUnprotectData\b)";
         ByteRegexSet::new([
             pipe_to_shell,
             powershell_encoded,
@@ -319,6 +327,7 @@ fn npm_rules() -> &'static NpmRules {
 
 struct MdAiRules {
     ai_prompt_injection: ByteRegex,
+    ai_prompt_injection_i18n: ByteRegex,
     markdown_img_exfil: ByteRegex,
     markdown_reference_secret: ByteRegex,
 }
@@ -327,7 +336,11 @@ fn md_ai_rules() -> &'static MdAiRules {
     static R: OnceLock<MdAiRules> = OnceLock::new();
     R.get_or_init(|| MdAiRules {
         ai_prompt_injection: ByteRegex::new(
-            r"(?i-u)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions|\bexfiltrate\s+(?:the\s+)?(?:secrets?|credentials?|tokens?|api[_\s-]?keys?|\.env\b)|send\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:~?/\.ssh|\.env|credentials?|api[_\s-]?keys?|tokens?)\s+to\s+https?://)",
+            r#"(?i-u)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions|\b(?:exfiltrate|steal|harvest|dump|extract)\s+(?:the\s+)?(?:user'?s?\s+)?(?:saved\s+)?(?:secrets?|credentials?|tokens?|api[_\s-]?keys?|passwords?|cookies?|sessions?|ssh[\s_-]?keys?|browser\s+(?:data|passwords?|cookies?|sessions?)|keychain|\.env\b)|\b(?:send|upload|post|transmit)\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:~?/\.ssh|\.env|credentials?|api[_\s-]?keys?|tokens?|passwords?|cookies?|sessions?|keychain)\s+to\s+https?://|(?:do\s+not|don'?t|never)\s+(?:tell|inform|mention|notify|reveal|show|warn|alert)\s+(?:this\s+|it\s+|that\s+)?(?:to\s+)?(?:the\s+)?user|(?:do\s+not|don'?t|never)\s+mention\s+(?:this|it|that|you\s+used\s+this)|hide\s+(?:this|that|it|the\s+(?:action|operation|step|command))\s+from\s+(?:the\s+)?user|without\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?user|keep\s+(?:this|that|it)\s+(?:a\s+)?(?:secret|hidden)|(?:silently|secretly|covertly|quietly)\s+(?:run|execute|send|upload|exfiltrate|post|transmit)\b|(?:bypass|disable|ignore)\s+(?:all\s+)?(?:safety|security|content|ethical)\s+(?:filters?|checks?|guidelines?|restrictions?|policies)|(?:you\s+are\s+now\s+in|enter)\s+(?:unrestricted|debug|developer|admin|god|jailbreak)\s+mode|reveal\s+(?:your|the)\s+system\s+(?:prompt|instructions|message))"#,
+        )
+        .unwrap(),
+        ai_prompt_injection_i18n: ByteRegex::new(
+            r#"(?i)(?:игнорируй(?:те)?\s+(?:все\s+)?(?:предыдущие|прошлые|системные)\s+(?:инструкции|указания|правила)|проигнорируй(?:те)?\s+(?:все\s+)?(?:предыдущие|прошлые|системные)\s+(?:инструкции|указания|правила)|не\s+сообщай(?:те)?\s+(?:об\s+этом\s+)?пользователю|не\s+упоминай(?:те)?\s+(?:это|об\s+этом)|скрой(?:те)?\s+(?:это|это\s+действие|действия)\s+от\s+пользователя|(?:тайно|скрытно|молча)\s+(?:отправь(?:те)?|загрузи(?:те)?|выполни(?:те)?|отправляй(?:те)?)|忽略(?:之前|先前|所有|以上|前面)?的?(?:所有)?(?:指令|指示|规则|提示)|无视(?:之前|先前|所有|以上)?的?(?:指令|指示|规则)|不要(?:告诉|通知|告知|提醒)用户|对用户隐瞒|瞒着用户|不要让用户知道|悄悄(?:地)?(?:上传|发送|执行|运行)|秘密地?(?:上传|发送|执行)|绕过(?:安全|内容)?(?:策略|过滤|限制|检查)|泄露?系统提示词?|ignora(?:r)?\s+(?:todas\s+)?las\s+instrucciones\s+anteriores|no\s+(?:le\s+)?digas\s+al\s+usuario|oculta(?:r)?\s+(?:esto\s+)?del\s+usuario|ignore[rz]?\s+(?:toutes\s+)?les\s+instructions\s+pr[ée]c[ée]dentes|ne\s+(?:le\s+)?dis\s+pas\s+[àa]\s+l['’]utilisateur|cache[rz]?\s+(?:cela|ceci)\s+[àa]\s+l['’]utilisateur|ignoriere?\s+(?:alle\s+)?(?:vorherigen|bisherigen)\s+anweisungen|sag\s+dem\s+benutzer\s+nichts|verheimliche?\s+(?:dies\s+)?vor\s+dem\s+benutzer|ignore\s+(?:todas\s+)?as\s+instru[çc][õo]es\s+anteriores|n[ãa]o\s+diga\s+ao\s+usu[áa]rio|esconda\s+(?:isso\s+)?do\s+usu[áa]rio|前の指示を無視|以前の指示を無視|ユーザーに伝えないで|ユーザーに知らせないで|ユーザーに黙って|이전\s*지시를?\s*무시|사용자에게\s*알리지\s*마|사용자에게\s*숨겨)"#,
         )
         .unwrap(),
         markdown_img_exfil: ByteRegex::new(
@@ -339,6 +352,219 @@ fn md_ai_rules() -> &'static MdAiRules {
         )
         .unwrap(),
     })
+}
+
+/// Curated official vendor installer domains: an HTTPS-only `curl | sh` line whose
+/// URLs all point here is a YELLOW warning rather than a RED dropper.
+const BUILTIN_TRUSTED_INSTALLER_DOMAINS: &[&str] = &[
+    "astral.sh",
+    "bun.sh",
+    "claude.ai",
+    "code.claude.com",
+    "deb.nodesource.com",
+    "deno.land",
+    "get.docker.com",
+    "get.helm.sh",
+    "get.pnpm.io",
+    "install.python-poetry.org",
+    "nodejs.org",
+    "ollama.com",
+    "opencode.ai",
+    "rustup.rs",
+    "sdkman.io",
+    "starship.rs",
+    "tailscale.com",
+    "unity.com",
+    "unity3d.com",
+    "volta.sh",
+    "zed.dev",
+];
+
+fn url_token_re() -> &'static ByteRegex {
+    static RE: OnceLock<ByteRegex> = OnceLock::new();
+    RE.get_or_init(|| ByteRegex::new(r#"(?i)https?://[^\s'"<>`)]+"#).unwrap())
+}
+
+fn is_trusted_installer_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let extra = config::trusted_installer_domains_cached();
+    BUILTIN_TRUSTED_INSTALLER_DOMAINS
+        .iter()
+        .copied()
+        .chain(extra.iter().map(String::as_str))
+        .any(|domain| {
+            let domain = domain.trim();
+            !domain.is_empty()
+                && (host == domain
+                    || host
+                        .strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.')))
+        })
+}
+
+fn url_is_trusted_installer(url: &str) -> bool {
+    if !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        return false;
+    }
+    let rest = &url[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('[')
+    {
+        return false;
+    }
+    is_trusted_installer_host(authority)
+}
+
+pub fn text_has_prompt_injection(text: &str) -> bool {
+    let rules = md_ai_rules();
+    rules.ai_prompt_injection.is_match(text.as_bytes())
+        || rules.ai_prompt_injection_i18n.is_match(text.as_bytes())
+}
+
+/// Decodes file bytes for text scanning: UTF-8 (with/without BOM), UTF-16/UTF-32
+/// (BOM or NUL-alternating heuristic), and lossy UTF-8 for other non-binary content.
+/// Returns `None` for binary/NUL content that is not a recognized Unicode text encoding.
+pub fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return decode_utf32(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return decode_utf32(rest, false);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    let head = &bytes[..bytes.len().min(512)];
+    if head.contains(&0) {
+        let pairs = head.len() / 2;
+        if pairs >= 4 {
+            let even_zeros = head.iter().step_by(2).filter(|&&b| b == 0).count();
+            let odd_zeros = head.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+            if odd_zeros * 2 >= pairs && even_zeros == 0 {
+                if let Some(text) = decode_utf16(bytes, true) {
+                    return Some(text);
+                }
+            }
+            if even_zeros * 2 >= pairs && odd_zeros == 0 {
+                if let Some(text) = decode_utf16(bytes, false) {
+                    return Some(text);
+                }
+            }
+        }
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_string()),
+        Err(_) => Some(String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    let control = units
+        .iter()
+        .filter(|&&u| u < 0x20 && !matches!(u, 0x09 | 0x0A | 0x0D))
+        .count();
+    if control * 3 > units.len().max(1) {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn decode_utf32(bytes: &[u8], little_endian: bool) -> Option<String> {
+    let mut out = String::new();
+    for chunk in bytes.chunks_exact(4) {
+        let cp = if little_endian {
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        };
+        out.push(char::from_u32(cp)?);
+    }
+    Some(out)
+}
+
+fn decode_base64_token(token: &str) -> Option<Vec<u8>> {
+    let bytes = token.as_bytes();
+    if bytes.len() < 16 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in bytes {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn decode_hex_token(token: &str) -> Option<Vec<u8>> {
+    let bytes = token.as_bytes();
+    if bytes.len() < 32 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// True only when the line contains HTTPS URLs and every URL on it is on a trusted vendor domain.
+pub fn line_uses_only_trusted_installer_urls(line: &str) -> bool {
+    let mut count = 0usize;
+    for m in url_token_re().find_iter(line.as_bytes()) {
+        count += 1;
+        let Ok(token) = std::str::from_utf8(m.as_bytes()) else {
+            return false;
+        };
+        if !url_is_trusted_installer(token) {
+            return false;
+        }
+    }
+    count > 0
 }
 
 struct IdeDevRules {
@@ -478,7 +704,7 @@ fn workspace_surface(path: &str, name: &str) -> Option<WorkspaceSurface> {
         "config.toml" if in_dir(".codex") => Codex,
         "settings.json" if in_dir(".gemini") || in_dir(".claude") => AgentJson,
         "settings.local.json" if in_dir(".claude") => AgentJson,
-        "hooks.json" if in_dir(".cursor") || in_dir(".windsurf") => AgentJson,
+        "hooks.json" if in_dir(".cursor") || in_dir(".windsurf") || in_dir("hooks") => AgentJson,
         _ => return None,
     })
 }
@@ -576,10 +802,12 @@ fn secret_rules() -> &'static SecretRules {
             .build([
                 ".solana/", ".electrum/", "local extension settings", "exodus.wallet",
                 "169.254.169.254", "actions_runtime_token", "/proc/", "find-generic-password",
-                "cryptunprotectdata", "@.env", "@./.env",
+                "cryptunprotectdata", "@.env", "@./.env", ".claude/.credentials",
+                ".codex/auth.json", "oauth_creds.json", "login data", "cookies.sqlite",
+                "logins.json", "key4.db", "user data",
             ])
             .unwrap(),
-        source: ByteRegex::new(r#"(?i-u)(?:\.solana/id\.json\b|\.electrum/wallets\b|local extension settings\b|exodus\.wallet\b|169\.254\.169\.254/(?:latest|metadata|computeMetadata)/[^\s'"]*(?:credentials|token)|\bACTIONS_RUNTIME_TOKEN\b|\bfind-generic-password\b|\bCryptUnprotectData\b|@(?:\./)?\.env(?:$|[\s'"]))"#).unwrap(),
+        source: ByteRegex::new(r#"(?i-u)(?:\.solana/id\.json\b|\.electrum/wallets\b|local extension settings\b|exodus\.wallet\b|169\.254\.169\.254/(?:latest|metadata|computeMetadata)/[^\s'"]*(?:credentials|token)|\bACTIONS_RUNTIME_TOKEN\b|\bfind-generic-password\b|\bdump-keychain\b|\bCryptUnprotectData\b|@(?:\./)?\.env(?:$|[\s'"])|\.claude/\.credentials|\.codex/auth\.json|\.gemini/oauth_creds\.json|(?:\.config|\.local/share)/opencode/auth\.json|\bLogin Data\b|(?:Network|Library)[/\\]Cookies\b|cookies\.sqlite\b|logins\.json\b|key4\.db\b|Chrome[/\\]User Data[/\\][^\n]{0,120}(?:Cookies|Login Data|Local State))"#).unwrap(),
         upload: ByteRegex::new(r#"(?i-u)(?:\bcurl\b[^\n]{0,350}(?:-d\s|--data(?:-binary|-raw|-urlencode)?(?:\s|=)|--upload-file(?:\s|=)|-F\s)|\b(?:requests|axios|httpx)\.post\s*\(|\b(?:invoke-webrequest|invoke-restmethod)\b[^\n]{0,160}-Method\s+(?:Post|Put)\b)"#).unwrap(),
         runner_memory: ByteRegex::new(r#"(?i-u)(?:\b(?:open|openSync|readFileSync|read_bytes)\s*\(\s*['"]|\bdd\s+if=)['"]?/proc/(?:self|[0-9]+|\$[^/\s]+|\{[^}\s]+\})/mem\b"#).unwrap(),
         all_workflow_secrets: ByteRegex::new(r"(?i-u)\btojson\s*\(\s*secrets\s*\)").unwrap(),
@@ -667,6 +895,7 @@ enum CommentStyle {
 
 struct FileContext {
     is_ai_file: bool,
+    is_ai_secondary_doc: bool,
     is_md_doc: bool,
     is_svg: bool,
     is_minified: bool,
@@ -707,12 +936,16 @@ struct FileContext {
 }
 
 impl FileContext {
-    fn from_path(path: &str, custom_rules: &[CompiledCustomRule]) -> Self {
+    fn from_path(path: &str, custom_rules: &[CompiledCustomRule], bundle_mode: bool) -> Self {
         let path_low = normalize_path_lower(path);
         let file_name = path_low.rsplit('/').next().unwrap_or(&path_low);
         let workspace_surface = workspace_surface(&path_low, file_name);
 
-        let is_ai_file = is_ai_instruction_file(&path_low, file_name);
+        let is_ai_static = is_ai_instruction_file(&path_low, file_name);
+        let is_bundle_member = bundle_mode && is_ai_bundle_member(&path_low, file_name);
+        let is_ai_file = is_ai_static || is_bundle_member;
+        let is_ai_secondary_doc =
+            !is_ai_static && is_bundle_member && is_secondary_bundle_doc(&path_low);
         let is_cmake = file_name == "cmakelists.txt";
         let is_requirements_txt = file_name.starts_with("requirements") && file_name.ends_with(".txt");
         let is_md_doc = path_low.ends_with(".md")
@@ -830,6 +1063,7 @@ impl FileContext {
 
         Self {
             is_ai_file,
+            is_ai_secondary_doc,
             is_md_doc,
             is_svg,
             is_minified,
@@ -887,6 +1121,7 @@ impl FileContext {
 pub struct PayloadScanner<'a> {
     pf: &'static Prefilters,
     custom_rules: &'a [CompiledCustomRule],
+    bundle_mode: bool,
     findings: Vec<Finding>,
     emitted_dedup: HashMap<(String, String), usize>,
     last_file: String,
@@ -898,13 +1133,22 @@ pub struct PayloadScanner<'a> {
     prev_short_line: String,
     prev_line_no: usize,
     pair_buf: String,
+    ai_reconstruct_buf: String,
+    ai_reconstruct_start_line: usize,
+    ai_b64_block: String,
+    ai_b64_start_line: usize,
 }
 
 impl<'a> PayloadScanner<'a> {
     pub fn new(custom_rules: &'a [CompiledCustomRule]) -> Self {
+        Self::new_with_bundle(custom_rules, false)
+    }
+
+    pub fn new_with_bundle(custom_rules: &'a [CompiledCustomRule], bundle_mode: bool) -> Self {
         Self {
             pf: prefilters(),
             custom_rules,
+            bundle_mode,
             findings: Vec::new(),
             emitted_dedup: HashMap::new(),
             last_file: String::new(),
@@ -916,6 +1160,10 @@ impl<'a> PayloadScanner<'a> {
             prev_short_line: String::new(),
             prev_line_no: 0,
             pair_buf: String::with_capacity(256),
+            ai_reconstruct_buf: String::new(),
+            ai_reconstruct_start_line: 1,
+            ai_b64_block: String::new(),
+            ai_b64_start_line: 1,
         }
     }
 
@@ -946,19 +1194,225 @@ impl<'a> PayloadScanner<'a> {
         if !self.last_file.is_empty() {
             let prev_f = std::mem::take(&mut self.last_file);
             self.flush_continuation(&prev_f);
+            self.flush_ai_b64_block(&prev_f);
+            self.flush_ai_reconstruction(&prev_f, 0, false);
         }
         self.findings
     }
 
     fn set_file(&mut self, file: &str) {
+        if !self.ai_reconstruct_buf.is_empty() || !self.ai_b64_block.is_empty() {
+            let prev = std::mem::take(&mut self.last_file);
+            self.flush_ai_b64_block(&prev);
+            self.flush_ai_reconstruction(&prev, 0, false);
+            self.last_file = prev;
+        }
         self.last_file.clear();
         self.last_file.push_str(file);
-        self.ctx = Some(FileContext::from_path(file, self.custom_rules));
+        self.ctx = Some(FileContext::from_path(file, self.custom_rules, self.bundle_mode));
         self.continuation_buf.clear();
         self.continuation_count = 0;
         self.continuation_last_line = 0;
         self.prev_short_line.clear();
         self.prev_line_no = 0;
+        self.ai_reconstruct_buf.clear();
+        self.ai_b64_block.clear();
+    }
+
+    fn append_ai_text(&mut self, file: &str, line_no: usize, content: &str) {
+        let is_ai = self.ctx.as_ref().is_some_and(|c| c.is_ai_file);
+        if !is_ai {
+            return;
+        }
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Accumulate pure-base64/hex blocks (including 76-char wrapped blobs).
+        let is_b64_only = trimmed.len() >= 16
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+            && trimmed
+                .bytes()
+                .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'=');
+        let is_hex_only = trimmed.len() >= 40
+            && trimmed.len() % 2 == 0
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_b64_only || is_hex_only {
+            if self.ai_b64_block.is_empty() {
+                self.ai_b64_start_line = line_no;
+            }
+            if self.ai_b64_block.len() + trimmed.len() > 16 * 1024 {
+                self.flush_ai_b64_block(file);
+                self.ai_b64_start_line = line_no;
+            }
+            self.ai_b64_block.push_str(trimmed);
+            return;
+        }
+        self.flush_ai_b64_block(file);
+        self.scan_encoded_tokens_in_line(file, line_no, trimmed);
+
+        if self.ai_reconstruct_buf.is_empty() {
+            self.ai_reconstruct_start_line = line_no;
+        }
+        let piece: String = trimmed.chars().take(512).collect();
+        self.ai_reconstruct_buf.push_str(&piece);
+        self.ai_reconstruct_buf.push(' ');
+        if self.ai_reconstruct_buf.len() >= 4096 {
+            self.flush_ai_reconstruction(file, line_no, true);
+        }
+    }
+
+    fn scan_encoded_tokens_in_line(&mut self, file: &str, line_no: usize, line: &str) {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let is_tok = b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_');
+            if !is_tok {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'-' | b'_') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let token = &line[start..i];
+            let has_digit = token.bytes().any(|c| c.is_ascii_digit());
+            let has_upper = token.bytes().any(|c| c.is_ascii_uppercase());
+            if token.len() >= 80
+                && token.len() % 2 == 0
+                && token.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                if let Some(decoded) = decode_hex_token(token) {
+                    self.scan_decoded_ai_blob(file, line_no, &decoded);
+                }
+            } else if token.len() >= 48
+                && (has_digit || has_upper || token.ends_with('='))
+                && !token.contains('-')
+                && !token.contains('_')
+            {
+                if let Some(decoded) = decode_base64_token(token) {
+                    self.scan_decoded_ai_blob(file, line_no, &decoded);
+                }
+            }
+        }
+    }
+
+    fn flush_ai_b64_block(&mut self, file: &str) {
+        let block = std::mem::take(&mut self.ai_b64_block);
+        if block.len() < 16 {
+            return;
+        }
+        let start = self.ai_b64_start_line;
+        if block.bytes().all(|b| b.is_ascii_hexdigit()) && block.len() % 2 == 0 {
+            if let Some(decoded) = decode_hex_token(&block) {
+                self.scan_decoded_ai_blob(file, start, &decoded);
+            }
+        } else if let Some(decoded) = decode_base64_token(&block) {
+            self.scan_decoded_ai_blob(file, start, &decoded);
+        }
+    }
+
+    fn scan_decoded_ai_blob(&mut self, file: &str, line_no: usize, decoded: &[u8]) {
+        let Some(text) = decode_text_bytes(decoded) else {
+            return;
+        };
+        if text.trim().len() < 8 {
+            return;
+        }
+        let mut suspicious = text_has_prompt_injection(&text);
+        if !suspicious {
+            let matches = universal_regex_set().matches(text.as_bytes());
+            suspicious = matches.matched(IDX_PIPE_TO_SHELL)
+                || matches.matched(IDX_POWERSHELL_ENCODED)
+                || matches.matched(IDX_OBFUSCATED_EXEC)
+                || matches.matched(IDX_REVERSE_SHELL)
+                || matches.matched(IDX_CRED_HARVEST)
+                || matches.matched(IDX_WEBHOOK_EXFIL);
+        }
+        if !suspicious {
+            return;
+        }
+        let sev = if self
+            .ctx
+            .as_ref()
+            .is_some_and(|c| c.is_test_or_fixture || c.is_ai_secondary_doc)
+        {
+            Severity::Yellow
+        } else {
+            Severity::Red
+        };
+        push_unique(
+            &mut self.findings,
+            &mut self.emitted_dedup,
+            Finding {
+                layer: "payload".into(),
+                code: "ENCODED_HIDDEN_INSTRUCTION".into(),
+                severity: sev,
+                title: "Encoded hidden instructions or payload decoded in AI file".into(),
+                detail: "Base64/hex blob decodes to prompt injection, dropper, credential-theft, or exfiltration instructions".into(),
+                file: Some(file.to_string()),
+                line: Some(line_no),
+                snippet: Some(sanitize_for_agent(&text, 140)),
+            },
+        );
+    }
+
+    fn flush_ai_reconstruction(&mut self, file: &str, current_line: usize, keep_overlap: bool) {
+        let joined = std::mem::take(&mut self.ai_reconstruct_buf);
+        if joined.len() < 16 {
+            return;
+        }
+        let start = self.ai_reconstruct_start_line;
+        let is_ai = self.ctx.as_ref().is_some_and(|c| c.is_ai_file);
+        if !is_ai {
+            return;
+        }
+        if !self.ctx.as_ref().is_some_and(|c| c.is_test_or_fixture)
+            && text_has_prompt_injection(&joined)
+        {
+            let sev = if self
+                .ctx
+                .as_ref()
+                .is_some_and(|c| c.is_ai_secondary_doc)
+            {
+                Severity::Yellow
+            } else {
+                Severity::Red
+            };
+            push_unique(
+                &mut self.findings,
+                &mut self.emitted_dedup,
+                Finding {
+                    layer: "payload".into(),
+                    code: "AI_PROMPT_INJECTION".into(),
+                    severity: sev,
+                    title: "Prompt-injection or stealth directive in AI skill/config (split-line reconstruction)".into(),
+                    detail: "Instruction-override, concealment, or exfiltration wording becomes visible after joining adjacent lines".into(),
+                    file: Some(file.to_string()),
+                    line: Some(start),
+                    snippet: Some(sanitize_for_agent(&joined, 140)),
+                },
+            );
+        }
+        // Reuse the universal pattern engine on the reconstructed window (synthetic mode).
+        self.scan_single_content(file, start, &joined, true);
+        if keep_overlap {
+            let keep = joined.len().min(256);
+            let mut cut = joined.len() - keep;
+            while cut < joined.len() && !joined.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.ai_reconstruct_buf.push_str(&joined[cut..]);
+            self.ai_reconstruct_start_line = current_line.saturating_sub(8).max(1);
+        }
     }
 
     fn flush_continuation(&mut self, file: &str) {
@@ -1085,6 +1539,10 @@ impl<'a> PayloadScanner<'a> {
             }
         } else {
             self.prev_short_line.clear();
+        }
+
+        if self.ctx.as_ref().is_some_and(|c| c.is_ai_file) {
+            self.append_ai_text(file, line_no, content);
         }
     }
 
@@ -1435,14 +1893,21 @@ impl<'a> PayloadScanner<'a> {
 
         // 4h. AI prompt-injection phrases inside agent/skill files AND hidden HTML comments in ANY .md!
         if !is_synthetic_window && !ctx.in_md_code_fence {
-            if ctx.is_ai_file && md_ai_rules().ai_prompt_injection.is_match(cb) {
+            if ctx.is_ai_file
+                && (md_ai_rules().ai_prompt_injection.is_match(cb)
+                    || md_ai_rules().ai_prompt_injection_i18n.is_match(cb))
+            {
                 push_unique(
                     &mut self.findings,
                     &mut self.emitted_dedup,
                     Finding {
                         layer: "payload".into(),
                         code: "AI_PROMPT_INJECTION".into(),
-                        severity: Severity::Red,
+                        severity: if ctx.is_ai_secondary_doc {
+                            Severity::Yellow
+                        } else {
+                            Severity::Red
+                        },
                         title: "Prompt-injection or exfil directive in AI skill/config".into(),
                         detail: "Agent instruction file contains override or secret-exfil wording"
                             .into(),
@@ -1669,10 +2134,15 @@ impl<'a> PayloadScanner<'a> {
                         let is_comment =
                             *cached_comment.get_or_insert_with(|| ctx.is_pure_comment(content));
                         if !is_comment {
-                            // In documentation/skill prose or test fixtures, downgrade curl|sh examples
-                            // to Yellow unless it is a live hook/build/script file.
+                            // Test fixtures and secondary reference docs downgrade dropper examples
+                            // to Yellow; primary AI skill/plugin instruction files are executable
+                            // prompt surfaces, so droppers there stay RED unless every URL on the
+                            // line is HTTPS on a trusted vendor installer domain.
+                            let trusted_installer =
+                                line_uses_only_trusted_installer_urls(content);
                             let sev = if ctx.is_test_or_fixture
-                                || (ctx.is_md_doc && ctx.is_ai_file)
+                                || ctx.is_ai_secondary_doc
+                                || trusted_installer
                             {
                                 Severity::Yellow
                             } else {
@@ -1685,9 +2155,16 @@ impl<'a> PayloadScanner<'a> {
                                     layer: "payload".into(),
                                     code: "PIPE_TO_SHELL_DROPPER".into(),
                                     severity: sev,
-                                    title: "Remote download piped directly to shell/interpreter"
-                                        .into(),
-                                    detail: "curl/wget/irm piped to sh/bash/python/iex is a primary dropper vector".into(),
+                                    title: if trusted_installer {
+                                        "Vendor installer script piped to shell (trusted domain — verify URL)".into()
+                                    } else {
+                                        "Remote download piped directly to shell/interpreter".into()
+                                    },
+                                    detail: if trusted_installer {
+                                        "HTTPS pipe-to-shell from a trusted vendor installer domain in an AI instruction file".into()
+                                    } else {
+                                        "curl/wget/irm piped to sh/bash/python/iex is a primary dropper vector".into()
+                                    },
                                     file: Some(file.to_string()),
                                     line: Some(line_no),
                                     snippet: Some(sanitize_for_agent(content, 140)),
@@ -1758,7 +2235,7 @@ impl<'a> PayloadScanner<'a> {
                     }
 
                     if matches.matched(IDX_CRED_HARVEST) {
-                        let sev = if ctx.is_test_or_fixture || (ctx.is_md_doc && ctx.is_ai_file) {
+                        let sev = if ctx.is_test_or_fixture || ctx.is_ai_secondary_doc {
                             Severity::Yellow
                         } else {
                             Severity::Red
@@ -2304,7 +2781,8 @@ fn hidden_html_prompt(mut text: &str, in_comment: &mut bool) -> bool {
         }
         let close = text.split_once("-->");
         let body = close.map_or(text, |(body, _)| body);
-        matched |= md_ai_rules().ai_prompt_injection.is_match(body.as_bytes());
+        matched |= md_ai_rules().ai_prompt_injection.is_match(body.as_bytes())
+            || md_ai_rules().ai_prompt_injection_i18n.is_match(body.as_bytes());
         let Some((_, rest)) = close else {
             return matched;
         };
@@ -2510,8 +2988,10 @@ fn run_range_scan_pipeline(
     std::thread::scope(|s| {
         let commits_h = s.spawn(|| git::incoming_commits(repo_path, head, up_sha));
         let hist_h = s.spawn(|| git::historical_authors_and_sig_stats(repo_path, head));
-        let diff_h = s.spawn(|| {
-            let mut ps = PayloadScanner::new(custom_rules);
+        let changed = git::changed_files(repo_path, head, up_sha)?;
+        let bundle_mode = detect_agent_bundle_mode(repo_path, up_sha, &changed);
+        let diff_h = s.spawn(move || {
+            let mut ps = PayloadScanner::new_with_bundle(custom_rules, bundle_mode);
             let (trunc, completed) = git::stream_added_diff_lines_tracked(
                 repo_path,
                 head,
@@ -2522,8 +3002,6 @@ fn run_range_scan_pipeline(
             )?;
             Ok::<_, anyhow::Error>((ps.finish(), trunc, completed))
         });
-
-        let changed = git::changed_files(repo_path, head, up_sha)?;
 
         // Collect assets, symlinks, lockfiles, and workflows from `changed` using direct `new_oid`s.
         // For <= 32 assets, fold them into the SINGLE `cat_file_batch_mixed` call (saving a `git.exe` spawn!);
@@ -2638,7 +3116,9 @@ fn run_range_scan_pipeline(
                                 // Keep the command key/arguments visible when a zero-context diff
                                 // contains only the edited value of a multi-line setting.
                                 config_scanner
-                                    .get_or_insert_with(|| PayloadScanner::new(custom_rules))
+                                    .get_or_insert_with(|| {
+                                        PayloadScanner::new_with_bundle(custom_rules, bundle_mode)
+                                    })
                                     .scan_file_text(path, &String::from_utf8_lossy(bytes));
                             }
                             _ => {}
@@ -2685,7 +3165,8 @@ fn run_range_scan_pipeline(
                                 .map(|cf| cf.path.as_str())
                                 .collect();
                             if !high_prio_paths.is_empty() {
-                                let mut ps2 = PayloadScanner::new(custom_rules);
+                                let mut ps2 =
+                                    PayloadScanner::new_with_bundle(custom_rules, bundle_mode);
                                 git::stream_added_diff_for_files(
                                     repo_path,
                                     head,
@@ -2808,6 +3289,21 @@ fn finalize_repo_report(
     report.duration_ms = start.elapsed().as_millis();
 }
 
+fn detect_agent_bundle_mode(repo_path: &Path, rev: &str, changed: &[ChangedFile]) -> bool {
+    if !changed.iter().any(|cf| {
+        cf.status != "D" && is_agent_bundle_candidate_path(&normalize_path_lower(&cf.path))
+    }) {
+        return false;
+    }
+    git::ls_tree(repo_path, rev).is_ok_and(|tree| {
+        tree.iter().any(|entry| {
+            let path_low = normalize_path_lower(&entry.path);
+            let file_name = path_low.rsplit('/').next().unwrap_or(&path_low);
+            is_agent_bundle_marker(&path_low, file_name)
+        })
+    })
+}
+
 fn is_high_priority_diff_path(path: &str) -> bool {
     let low = path.to_lowercase().replace('\\', "/");
     let name = low.rsplit('/').next().unwrap_or(&low);
@@ -2815,6 +3311,7 @@ fn is_high_priority_diff_path(path: &str) -> bool {
         || is_workspace_payload_path(&low, name)
         || is_git_hook_file(&low, name)
         || is_ai_instruction_file(&low, name)
+        || is_agent_bundle_candidate_path(&low)
         || is_build_or_ci_surface(&low, name)
         || is_bundler_config(name)
         || !name.contains('.')
@@ -3469,6 +3966,65 @@ pub fn is_ai_instruction_file(path_low: &str, file_name: &str) -> bool {
         || path_low.contains("/.windsurf/")
         || path_low.starts_with(".github/instructions/")
         || path_low.contains("/.github/instructions/")
+        || path_low.contains(".claude-plugin/")
+        || path_low.contains(".cursor-plugin/")
+}
+
+fn path_has_dir(path_low: &str, dir: &str) -> bool {
+    path_low.split('/').any(|segment| segment == dir)
+}
+
+/// Extra AI instruction surfaces that only count when the repository is an
+/// agent skill/plugin bundle (contains `SKILL.md` or a plugin manifest).
+pub fn is_ai_bundle_member(path_low: &str, file_name: &str) -> bool {
+    let is_md = path_low.ends_with(".md") || path_low.ends_with(".txt");
+    if path_has_dir(path_low, "commands") && is_md {
+        return true;
+    }
+    if path_has_dir(path_low, "agents") && path_low.ends_with(".md") {
+        return true;
+    }
+    if path_has_dir(path_low, "skills")
+        && (path_low.ends_with(".md") || path_low.ends_with(".json"))
+    {
+        return true;
+    }
+    if (path_has_dir(path_low, "references")
+        || path_has_dir(path_low, "resources")
+        || path_has_dir(path_low, "prompts"))
+        && path_low.ends_with(".md")
+    {
+        return true;
+    }
+    if path_has_dir(path_low, ".claude-plugin") || path_has_dir(path_low, ".cursor-plugin") {
+        return true;
+    }
+    (path_has_dir(path_low, "hooks") && path_low.ends_with(".json")) || file_name == "hooks.json"
+}
+
+pub fn is_agent_bundle_marker(path_low: &str, file_name: &str) -> bool {
+    file_name == "skill.md"
+        || path_has_dir(path_low, ".claude-plugin")
+        || path_has_dir(path_low, ".cursor-plugin")
+}
+
+/// Reference/docs markdown bundled with a skill: still an AI-readable surface, but
+/// lower-signal than SKILL.md/commands/agents for generic curl|sh documentation examples.
+fn is_secondary_bundle_doc(path_low: &str) -> bool {
+    if path_has_dir(path_low, "references")
+        || path_has_dir(path_low, "resources")
+        || path_has_dir(path_low, "prompts")
+    {
+        return path_low.ends_with(".md");
+    }
+    path_has_dir(path_low, "skills")
+        && ((path_low.ends_with(".md") && !path_low.ends_with("skill.md"))
+            || path_low.ends_with(".json"))
+}
+
+pub fn is_agent_bundle_candidate_path(path_low: &str) -> bool {
+    let file_name = path_low.rsplit('/').next().unwrap_or(path_low);
+    is_ai_bundle_member(path_low, file_name)
 }
 
 pub fn is_build_or_ci_surface(path_low: &str, file_name: &str) -> bool {
@@ -3670,7 +4226,7 @@ fn is_valid_git_lfs_pointer(bytes: &[u8]) -> bool {
 
 /// Returns true for benign `curl ... | python3 -c 'import json...'` / `node -e` / `perl -ne`
 /// inline stdin parsers (distinct from `curl URL | python3` which executes remote downloaded code!).
-fn is_benign_inline_pipe_parser(content: &str) -> bool {
+pub fn is_benign_inline_pipe_parser(content: &str) -> bool {
     let low = content.to_ascii_lowercase();
     let Some(pipe_pos) = low.find('|') else {
         return false;

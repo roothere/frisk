@@ -30,6 +30,7 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 dirs = "5"
+flate2 = "1"
 owo-colors = "4"
 rayon = "1"
 regex = "1"

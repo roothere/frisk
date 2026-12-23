@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::git;
 use crate::ledger::{self, LedgerAction, LedgerEntry};
 use crate::scanner::{self, Finding, RepoReport, RiskLevel, ScanOptions};
+use crate::skills::{self, SkillReport};
 use anyhow::Result;
 use chrono::Utc;
 use rayon::prelude::*;
@@ -331,6 +332,25 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "frisk_audit_skill",
+            "title": "Audit AI Agent Skill or Plugin Before Installing",
+            "description": "Audit an installed skill directory (`path`) or remote skill source (`source`: owner/repo, GitHub URL, skills.sh URL) for prompt-only droppers, credential/session exfiltration, hidden Unicode, and plugin hook payloads. Read-only; writes nothing.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Skill repo source: owner/repo, owner/repo@skill, GitHub URL, or https://skills.sh/owner/repo/skill" },
+                    "path": { "type": "string", "description": "Local skill directory or SKILL.md path to audit" },
+                    "check_github_meta": { "type": "boolean", "description": "Query GitHub API for repo age/push cooldown/star-farm check (default true)" },
+                    "full": { "type": "boolean", "description": "Return full raw findings array instead of compact grouped summary (default false)" }
+                }
+            }
+        },
+        {
             "name": "frisk_clone",
             "title": "Safely Clone Git Repository After Quarantine Audit",
             "description": "Safely clone a remote Git repository into dest ONLY after quarantine audit passes. Refuses RED repositories; blocks YELLOW unless allow_yellow=true.",
@@ -459,6 +479,27 @@ fn group_findings_compact(findings: &[Finding]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn compact_skill_report(r: &SkillReport) -> Value {
+    json!({
+        "name": scanner::sanitize_for_agent(&r.name, 120),
+        "path": scanner::sanitize_for_agent(&r.path, 240),
+        "risk": r.risk,
+        "files": r.files,
+        "scanned_files": r.scanned_files,
+        "truncated": r.truncated,
+        "findings_count": r.findings.len(),
+        "findings_grouped": group_findings_compact(&r.findings),
+    })
+}
+
+fn sanitize_skill_report(r: &SkillReport) -> SkillReport {
+    let mut out = r.clone();
+    out.name = scanner::sanitize_for_agent(&r.name, 120);
+    out.path = scanner::sanitize_for_agent(&r.path, 240);
+    out.findings = sanitize_findings_vec(&r.findings);
+    out
 }
 
 fn compact_clone_report(r: &CloneAuditReport) -> Value {
@@ -711,6 +752,54 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &Config) -> std::result::Result<
             };
             out["recommended_action"] = json!(recommended_action(report.risk));
             // Audit succeeded; RED is a data verdict inside `risk`, NOT a tool execution error.
+            Ok((out, false))
+        }
+
+        "frisk_audit_skill" => {
+            let source = opt_nonempty_str(args, "source")?;
+            let path = opt_nonempty_str(args, "path")?;
+            if source.is_some() == path.is_some() {
+                return Err(DispatchErr::InvalidParams(
+                    "provide exactly one of `source` or `path`".into(),
+                ));
+            }
+            let full = opt_bool(args, "full", false)?;
+            if let Some(path) = path {
+                if path.starts_with('-') {
+                    return Err(DispatchErr::InvalidParams(
+                        "invalid `path`: must not start with `-`".into(),
+                    ));
+                }
+                let report = skills::audit_skill_dir(Path::new(path))?;
+                let mut out = if full {
+                    serde_json::to_value(sanitize_skill_report(&report))?
+                } else {
+                    compact_skill_report(&report)
+                };
+                out["recommended_action"] = json!(recommended_action(report.risk));
+                return Ok((out, false));
+            }
+            let url = source.unwrap_or_default();
+            if url.starts_with('-') {
+                return Err(DispatchErr::InvalidParams(
+                    "invalid `source`: must not start with `-`".into(),
+                ));
+            }
+            let check_meta = opt_bool(args, "check_github_meta", cfg.check_github_meta)?;
+            let report = clone_audit::audit_url(
+                url,
+                &CloneAuditOptions {
+                    check_github_meta: check_meta,
+                    run_external: cfg.external_scanners,
+                    cooldown_hours: cfg.cooldown_hours,
+                },
+            )?;
+            let mut out = if full {
+                serde_json::to_value(sanitize_clone_report(&report))?
+            } else {
+                compact_clone_report(&report)
+            };
+            out["recommended_action"] = json!(recommended_action(report.risk));
             Ok((out, false))
         }
 

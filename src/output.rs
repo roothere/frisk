@@ -1,8 +1,11 @@
+use crate::agent_config::{AgentConfigAuditReport, ConfigVerifyReport};
 use crate::clone_audit::CloneAuditReport;
 use crate::config::{DoctorReport, Policy};
 use crate::git::{ChangedFile, DiscoveredRepo, RepoDisposition};
 use crate::ledger::{LedgerAction, LedgerEntry};
+use crate::mcp_audit::McpAuditReport;
 use crate::scanner::{self, Finding, RepoReport, RiskLevel, Severity};
+use crate::skills::{SkillsAuditReport, SkillsVerifyReport};
 use owo_colors::OwoColorize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -27,6 +30,160 @@ pub fn print_doctor(report: &DoctorReport) {
 pub fn clone_sarif(report: &CloneAuditReport, policy: &Policy) -> Value {
     let mut sarif = Sarif::default();
     sarif.add_findings(&report.findings, &[], Some(""), policy);
+    sarif.finish()
+}
+
+pub fn mcp_audit_sarif(report: &McpAuditReport, policy: &Policy) -> Value {
+    let mut sarif = Sarif::default();
+    for cfg in &report.configs {
+        sarif.add_findings(&cfg.findings, &[], Some(""), policy);
+    }
+    for listing in &report.listings {
+        sarif.add_findings(&listing.findings, &[], Some(""), policy);
+    }
+    sarif.finish()
+}
+
+pub fn agent_config_sarif(report: &AgentConfigAuditReport, policy: &Policy) -> Value {
+    let mut sarif = Sarif::default();
+    for file in &report.files {
+        sarif.add_findings(&file.findings, &[], Some(""), policy);
+    }
+    sarif.finish()
+}
+
+pub fn print_mcp_audit(report: &McpAuditReport) {
+    println!(
+        "{} — {} config file(s), {} saved listing tool(s)",
+        "frisk mcp audit".bold(),
+        report.total_configs,
+        report.total_tools
+    );
+    for cfg in &report.configs {
+        let badge = risk_badge(cfg.risk);
+        println!(
+            "\n{} {} — {} server(s)",
+            badge,
+            scanner::sanitize_for_agent(&cfg.path, 160),
+            cfg.servers
+        );
+        for f in cfg.findings.iter().take(12) {
+            println!(
+                "  - [{:?}] {} — {}",
+                f.severity,
+                f.code,
+                scanner::sanitize_for_agent(&f.title, 140)
+            );
+        }
+    }
+    for listing in &report.listings {
+        let badge = risk_badge(listing.risk);
+        println!(
+            "\n{} {} — {} tool(s)",
+            badge,
+            scanner::sanitize_for_agent(&listing.path, 160),
+            listing.tools
+        );
+        for f in listing.findings.iter().take(12) {
+            println!(
+                "  - [{:?}] {} — {}",
+                f.severity,
+                f.code,
+                scanner::sanitize_for_agent(&f.title, 140)
+            );
+        }
+    }
+    if report.configs.is_empty() && report.listings.is_empty() {
+        println!("No MCP configs or listings found. Pass --config <path> or --listings <path>.");
+    }
+    println!(
+        "\nSummary: {} red, {} yellow, {} green — overall {}",
+        report.red,
+        report.yellow,
+        report.green,
+        risk_badge(report.risk)
+    );
+}
+
+pub fn print_agent_config_audit(report: &AgentConfigAuditReport) {
+    println!(
+        "{} — {} file(s) scanned, {} with findings",
+        "frisk config audit".bold(),
+        report.total,
+        report.files_with_findings
+    );
+    for file in &report.files {
+        if file.findings.is_empty() {
+            continue;
+        }
+        println!(
+            "\n{} {} ({})",
+            risk_badge(scanner::grade_risk(&file.findings)),
+            scanner::sanitize_for_agent(&file.path, 160),
+            scanner::sanitize_for_agent(&file.kind, 40)
+        );
+        for f in file.findings.iter().take(12) {
+            println!(
+                "  - [{:?}] {} — {}",
+                f.severity,
+                f.code,
+                scanner::sanitize_for_agent(&f.title, 140)
+            );
+        }
+    }
+    if report.total == 0 {
+        println!("No agent config or instruction files found.");
+    }
+    println!(
+        "\nSummary: {} file(s): {} red, {} yellow, {} green — overall {}",
+        report.total,
+        report.red,
+        report.yellow,
+        report.green,
+        risk_badge(report.risk)
+    );
+}
+
+pub fn print_config_verify(report: &ConfigVerifyReport) {
+    println!(
+        "{} — ledger: {}{}",
+        "frisk config verify".bold(),
+        scanner::sanitize_for_agent(&report.ledger_path, 160),
+        if report.ledger_present { "" } else { " (not created yet)" }
+    );
+    for item in &report.items {
+        println!(
+            "  {} {:<11} {}",
+            risk_badge(item.risk),
+            item.status,
+            scanner::sanitize_for_agent(&item.path, 160)
+        );
+    }
+    if report.items.is_empty() {
+        println!("  No locked or discovered agent config/instruction files found.");
+    }
+    println!("  {}", report.recommended_action);
+}
+
+fn risk_badge(risk: RiskLevel) -> String {
+    match risk {
+        RiskLevel::Red | RiskLevel::Error => "RED".red().bold().to_string(),
+        RiskLevel::Yellow => "YELLOW".yellow().bold().to_string(),
+        _ => "GREEN".green().bold().to_string(),
+    }
+}
+
+pub fn skills_sarif(report: &SkillsAuditReport, policy: &Policy) -> Value {
+    let mut sarif = Sarif::default();
+    for skill in &report.skills {
+        let prefix = scanner::sanitize_for_agent(&skill.name, 80);
+        sarif.add_findings(
+            &skill.findings,
+            &[],
+            if prefix.is_empty() { None } else { Some(prefix.as_str()) },
+            policy,
+        );
+    }
     sarif.finish()
 }
 
@@ -544,6 +701,116 @@ pub fn print_inspect(report: &RepoReport, diff_excerpt: Option<&str>) {
         println!("\n{}", "Flagged diff excerpt:".bold());
         println!("{}", scanner::sanitize_multiline_for_agent(diff, 16_000));
     }
+}
+
+pub fn print_skills_audit(report: &SkillsAuditReport) {
+    println!(
+        "{} — {} skill(s) scanned",
+        "frisk skills audit".bold(),
+        report.total
+    );
+    if report.skills.is_empty() {
+        println!(
+            "No skills found. Pass a skill directory/SKILL.md or use --installed after installing skills."
+        );
+    }
+    for skill in &report.skills {
+        let badge = match skill.risk {
+            RiskLevel::Red | RiskLevel::Error => "RED".red().bold().to_string(),
+            RiskLevel::Yellow => "YELLOW".yellow().bold().to_string(),
+            _ => "GREEN".green().bold().to_string(),
+        };
+        println!(
+            "\n{} {} ({}) — {} file(s), {} finding(s)",
+            badge,
+            scanner::sanitize_for_agent(&skill.name, 80),
+            scanner::sanitize_for_agent(&skill.path, 160),
+            skill.scanned_files,
+            skill.findings.len()
+        );
+        for f in skill.findings.iter().take(10) {
+            let loc = match (&f.file, f.line) {
+                (Some(file), Some(line)) => {
+                    format!(" @ {}:{}", scanner::sanitize_for_agent(file, 80), line)
+                }
+                (Some(file), None) => format!(" @ {}", scanner::sanitize_for_agent(file, 80)),
+                _ => String::new(),
+            };
+            println!(
+                "  - [{:?}] {} — {}{}",
+                f.severity,
+                f.code,
+                scanner::sanitize_for_agent(&f.title, 120),
+                loc
+            );
+        }
+        if skill.findings.len() > 10 {
+            println!("  - ... and {} more finding(s)", skill.findings.len() - 10);
+        }
+    }
+    let overall = match report.risk {
+        RiskLevel::Red | RiskLevel::Error => "RED".red().bold().to_string(),
+        RiskLevel::Yellow => "YELLOW".yellow().bold().to_string(),
+        _ => "GREEN".green().bold().to_string(),
+    };
+    for warning in &report.capability_warnings {
+        println!(
+            "\n{} {}",
+            "CAPABILITY WARNING:".yellow().bold(),
+            scanner::sanitize_for_agent(warning, 220)
+        );
+    }
+    println!(
+        "\nSummary: {} skill(s): {} red, {} yellow, {} green — overall {}",
+        report.total, report.red, report.yellow, report.green, overall
+    );
+}
+
+pub fn print_skills_verify(report: &SkillsVerifyReport) {
+    println!(
+        "{} — ledger: {}{}",
+        "frisk skills verify".bold(),
+        scanner::sanitize_for_agent(&report.ledger_path, 160),
+        if report.ledger_present { "" } else { " (not created yet)" }
+    );
+    for item in &report.items {
+        let badge = match item.risk {
+            RiskLevel::Red | RiskLevel::Error => "RED".red().bold().to_string(),
+            RiskLevel::Yellow => "YELLOW".yellow().bold().to_string(),
+            _ => "GREEN".green().bold().to_string(),
+        };
+        let detail = if item.status == "modified" || item.status == "missing" {
+            format!(
+                " (added: {}, modified: {}, removed: {})",
+                item.added.len(),
+                item.modified.len(),
+                item.removed.len()
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "  {} {:<11} {} — {}{}",
+            badge,
+            item.status,
+            scanner::sanitize_for_agent(&item.name, 80),
+            scanner::sanitize_for_agent(&item.path, 160),
+            detail
+        );
+        for file in item.modified.iter().take(5) {
+            println!("     modified: {}", scanner::sanitize_for_agent(file, 100));
+        }
+        for file in item.added.iter().take(5) {
+            println!("     added:    {}", scanner::sanitize_for_agent(file, 100));
+        }
+        for file in item.removed.iter().take(5) {
+            println!("     removed:  {}", scanner::sanitize_for_agent(file, 100));
+        }
+    }
+    if report.items.is_empty() {
+        println!("  No locked or installed skills found.");
+    }
+    println!("  {}", report.recommended_action);
 }
 
 pub fn print_history(entries: &[LedgerEntry], limit: usize) {

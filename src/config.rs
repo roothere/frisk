@@ -15,11 +15,16 @@ use std::time::{Duration, SystemTime};
 pub struct Policy {
     pub allow_codes: Vec<String>,
     pub ignore_paths: Vec<String>,
+    /// Extra vendor domains whose HTTPS `curl|sh` install lines are treated as YELLOW
+    /// warnings instead of RED droppers (built-in vendor domains always apply).
+    pub trusted_installer_domains: Vec<String>,
 }
 
 impl Policy {
     fn is_empty(&self) -> bool {
-        self.allow_codes.is_empty() && self.ignore_paths.is_empty()
+        self.allow_codes.is_empty()
+            && self.ignore_paths.is_empty()
+            && self.trusted_installer_domains.is_empty()
     }
 
     /// Reporting-only triage. RED and incomplete scans always remain visible.
@@ -174,6 +179,18 @@ pub fn ledger_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("history.jsonl"))
 }
 
+pub fn skills_ledger_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("skills-ledger.json"))
+}
+
+pub fn config_ledger_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("config-ledger.json"))
+}
+
+pub fn mcp_ledger_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("mcp-ledger.json"))
+}
+
 pub fn load_config(path: Option<&Path>) -> Result<(Config, PathBuf, bool)> {
     let p = match path {
         Some(explicit) => explicit.to_path_buf(),
@@ -246,6 +263,49 @@ pub fn load_custom_rules_cached() -> Arc<Vec<CompiledCustomRule>> {
         *guard = Some((p, mtime, Arc::clone(&compiled)));
     }
     compiled
+}
+
+/// Loads optional extra trusted installer domains from local `[policy]` config
+/// with an mtime-keyed cache so scanner loops never re-read disk.
+pub fn trusted_installer_domains_cached() -> Arc<Vec<String>> {
+    type DomainCacheEntry = (PathBuf, Option<SystemTime>, Arc<Vec<String>>);
+    static CACHE: OnceLock<Mutex<Option<DomainCacheEntry>>> = OnceLock::new();
+    let Ok(p) = config_path() else {
+        return Arc::new(Vec::new());
+    };
+    let mtime = fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ref cached_path, cached_mtime, ref domains)) = *guard {
+            if *cached_path == p && cached_mtime == mtime {
+                return Arc::clone(domains);
+            }
+        }
+    }
+    let domains: Vec<String> = fs::read_to_string(&p)
+        .ok()
+        .and_then(|raw| {
+            toml::from_str::<Config>(raw.trim_start_matches('\u{feff}')).ok()
+        })
+        .map(|cfg| {
+            cfg.policy
+                .trusted_installer_domains
+                .into_iter()
+                .map(|d| {
+                    d.trim()
+                        .trim_start_matches('.')
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase()
+                })
+                .filter(|d| !d.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let domains = Arc::new(domains);
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((p, mtime, Arc::clone(&domains)));
+    }
+    domains
 }
 
 /// Loads optional private local detection rules from `~/.config/frisk/rules.toml`.
@@ -486,6 +546,31 @@ pub fn doctor(
     for hook in HOOKS {
         checks.push(check_hook(home.as_deref(), &hook, frisk_on_path));
     }
+    let skill_summary = crate::skills::installed_summary();
+    let skills_status = if skill_summary.tampered > 0 {
+        "warning"
+    } else {
+        "ok"
+    };
+    let mut skills_check = DoctorCheck::new(
+        "skills",
+        skills_status,
+        json!({
+            "installed": skill_summary.installed,
+            "tampered": skill_summary.tampered,
+            "unverified": skill_summary.unverified,
+        }),
+    );
+    if skill_summary.tampered > 0 {
+        skills_check = skills_check.hint(
+            "Run `frisk skills verify` and remove or restore modified/missing skills.",
+        );
+    } else if skill_summary.unverified > 0 {
+        skills_check = skills_check.hint(
+            "Audit (`frisk skills audit --installed`) and lock approved skills (`frisk skills lock --installed`).",
+        );
+    }
+    checks.push(skills_check);
     if online {
         checks.extend(online_checks());
     }
@@ -851,6 +936,7 @@ mod tests {
         let policy = Policy {
             allow_codes: vec!["SIGNAL".into(), "DIFF_TRUNCATED".into()],
             ignore_paths: vec!["fixtures\\shared/".into(), " ".into()],
+            ..Policy::default()
         };
         let mut finding = Finding {
             layer: "test".into(),

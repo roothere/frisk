@@ -263,6 +263,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "flate2",
  "owo-colors",
  "rayon",
  "regex",

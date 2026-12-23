@@ -205,6 +205,78 @@ fn local_file_urls_decode_spaces_and_verify_git_roots() {
     assert_eq!(decode_file_path("/bad%2"), None);
 }
 
+/// Normalizes skill/plugin source specs into a GitHub repository URL:
+/// `owner/repo`, `owner/repo@skill`, `https://github.com/owner/repo/tree/...`,
+/// and `https://skills.sh/owner/repo/skill` all map to the source repository.
+pub fn normalize_skill_source(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('~')
+        || trimmed.contains('\\')
+        || trimmed
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| *b == b':' && trimmed.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !trimmed.contains("://") {
+        let base = match trimmed.split_once('@') {
+            Some((left, _)) if !left.contains('@') => left,
+            _ => trimmed,
+        };
+        let parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 && valid_part(parts[0]) && valid_part(parts[1]) {
+            let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+            return Some(format!("https://github.com/{}/{}", parts[0], repo));
+        }
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let (host, path) = rest.split_once('/')?;
+    let host = host
+        .rsplit('@')
+        .next()
+        .unwrap_or(host)
+        .split(':')
+        .next()
+        .unwrap_or(host)
+        .to_ascii_lowercase();
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if host == "skills.sh" || host == "www.skills.sh" {
+        if parts.len() >= 2 && valid_part(parts[0]) && valid_part(parts[1]) {
+            let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+            return Some(format!("https://github.com/{}/{}", parts[0], repo));
+        }
+        return None;
+    }
+    if (host == "github.com" || host == "www.github.com")
+        && parts.len() >= 2
+        && valid_part(parts[0])
+        && valid_part(parts[1])
+    {
+        let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+        return Some(format!("https://github.com/{}/{}", parts[0], repo));
+    }
+    None
+}
+
 fn parse_clone_remote(url: &str) -> git::RemoteInfo {
     let path = url.trim();
     let remote = git::parse_remote_url(path);
@@ -214,6 +286,9 @@ fn parse_clone_remote(url: &str) -> git::RemoteInfo {
         && Path::new(path).is_dir()
     {
         return git::parse_remote_url(&format!("./{path}"));
+    }
+    if let Some(normalized) = normalize_skill_source(path) {
+        return git::parse_remote_url(&normalized);
     }
     remote
 }
@@ -379,6 +454,13 @@ fn audit_quarantined_repo(
         None => git::rev_parse(quarantine_dir, "HEAD")?,
     };
     let tree = git::ls_tree(quarantine_dir, &head_oid)?;
+    let has_agent_bundle = tree.iter().any(|e| {
+        let path_low = scanner::normalize_path_lower(&e.path);
+        let file_name = path_low.rsplit('/').next().unwrap_or(&path_low);
+        scanner::is_agent_bundle_marker(&path_low, file_name)
+    });
+    let tree_by_path: HashMap<&str, &TreeEntry> =
+        tree.iter().map(|e| (e.path.as_str(), e)).collect();
 
     let custom_rules = config::load_custom_rules_cached();
     let mut findings = Vec::new();
@@ -496,6 +578,7 @@ fn audit_quarantined_repo(
     let mut selected_assets: Vec<&TreeEntry> = Vec::new();
     let mut lockfile_entries: Vec<&TreeEntry> = Vec::new();
     let mut archive_entries = Vec::new();
+    let mut bytecode_entries: Vec<&TreeEntry> = Vec::new();
     let mut workflow_entries: Vec<&TreeEntry> = Vec::new();
     let mut missing_blobs = 0usize;
 
@@ -525,7 +608,9 @@ fn audit_quarantined_repo(
         }
 
         let is_autoexec = scanner::is_autoexec_dev_hook(&path_low, file_name);
-        let is_ai = !is_autoexec && scanner::is_ai_instruction_file(&path_low, file_name);
+        let is_ai = !is_autoexec
+            && (scanner::is_ai_instruction_file(&path_low, file_name)
+                || (has_agent_bundle && scanner::is_ai_bundle_member(&path_low, file_name)));
         if is_autoexec {
             findings.push(Finding {
                 layer: "surface".into(),
@@ -575,19 +660,23 @@ fn audit_quarantined_repo(
                 snippet: None,
             });
         } else if scanner::is_bytecode_or_wasm_binary(&path_low) {
-            findings.push(Finding {
-                layer: "surface".into(),
-                code: "BYTECODE_OR_WASM_IN_REPO".into(),
-                severity: Severity::Yellow,
-                title: format!(
-                    "Bytecode/WebAssembly artifact committed in repo: {}",
-                    scanner::sanitize_for_agent(&e.path, 100)
-                ),
-                detail: "Committed `.wasm`/`.pyc`/`.jar` artifact warrants review".into(),
-                file: Some(e.path.clone()),
-                line: None,
-                snippet: None,
-            });
+            if path_low.ends_with(".pyc") || path_low.ends_with(".pyo") {
+                bytecode_entries.push(e);
+            } else {
+                findings.push(Finding {
+                    layer: "surface".into(),
+                    code: "BYTECODE_OR_WASM_IN_REPO".into(),
+                    severity: Severity::Yellow,
+                    title: format!(
+                        "Bytecode/WebAssembly artifact committed in repo: {}",
+                        scanner::sanitize_for_agent(&e.path, 100)
+                    ),
+                    detail: "Committed `.wasm`/`.pyc`/`.jar` artifact warrants review".into(),
+                    file: Some(e.path.clone()),
+                    line: None,
+                    snippet: None,
+                });
+            }
         }
 
         if e.size == git::UNKNOWN_BLOB_SIZE {
@@ -602,7 +691,9 @@ fn audit_quarantined_repo(
             continue;
         }
 
-        if (22..=MAX_ARCHIVE_BYTES as u64).contains(&e.size) && is_zip_package(&path_low) {
+        if (18..=MAX_ARCHIVE_BYTES as u64).contains(&e.size)
+            && (is_zip_package(&path_low) || is_extended_archive_package(&path_low))
+        {
             archive_entries.push(e);
         }
 
@@ -808,6 +899,41 @@ fn audit_quarantined_repo(
         })
         .collect();
 
+    let mut bytecode_budget = 0u64;
+    let bytecode_slots: Vec<(&str, usize, Option<usize>)> = bytecode_entries
+        .into_iter()
+        .filter(|e| {
+            if bytecode_budget + e.size > MAX_ARCHIVE_TOTAL_BYTES {
+                return false;
+            }
+            bytecode_budget += e.size;
+            true
+        })
+        .take(64)
+        .map(|e| {
+            let pyc_slot = add_oid(
+                &mut unique_reqs,
+                &mut oid_to_slot,
+                e.oid.as_str(),
+                scanner::MAX_PRIORITY_BLOB_BYTES,
+            );
+            let source_slot = pyc_source_path_str(&e.path).and_then(|source_path| {
+                let src = tree_by_path.get(source_path.as_str())?;
+                if src.size > 0 && src.size <= MAX_HIGH_RISK_FILE_BYTES {
+                    Some(add_oid(
+                        &mut unique_reqs,
+                        &mut oid_to_slot,
+                        src.oid.as_str(),
+                        scanner::MAX_PRIORITY_BLOB_BYTES,
+                    ))
+                } else {
+                    None
+                }
+            });
+            (e.path.as_str(), pyc_slot, source_slot)
+        })
+        .collect();
+
     let inline_asset_start = unique_reqs.len();
     if inline_assets {
         for e in &selected_assets {
@@ -894,6 +1020,31 @@ fn audit_quarantined_repo(
         .filter_map(|&(p, slot)| loaded_blobs[slot].as_deref().map(|b| (p, b)))
         .collect();
 
+    // Required AI instruction files must never be silently skipped because of binary/NUL
+    // bytes: decodeable UTF-16/32 is handled by the scanner; unreadable ones become RED.
+    for &(path, slot) in &text_slots {
+        if let Some(bytes) = loaded_blobs[slot].as_deref() {
+            if scanner::decode_text_bytes(bytes).is_none() {
+                let low = scanner::normalize_path_lower(path);
+                let file_name = low.rsplit('/').next().unwrap_or(&low);
+                let is_ai = scanner::is_ai_instruction_file(&low, file_name)
+                    || (has_agent_bundle && scanner::is_ai_bundle_member(&low, file_name));
+                if is_ai {
+                    findings.push(Finding {
+                        layer: "surface".into(),
+                        code: "UNSUPPORTED_ENCODING".into(),
+                        severity: Severity::Red,
+                        title: "AI instruction file is binary or uses an unsupported encoding".into(),
+                        detail: "Required instruction content must be readable text; binary/NUL-obfuscated AI files can hide instructions from review".into(),
+                        file: Some(path.to_string()),
+                        line: None,
+                        snippet: None,
+                    });
+                }
+            }
+        }
+    }
+
     // Scan dependency blobs once while the text and symlink checks run.
     let (scanned_files, payload_findings, symlink_findings, dependency_findings) =
         std::thread::scope(|s| {
@@ -920,12 +1071,11 @@ fn audit_quarantined_repo(
                     let (cnt, findings_vec) = text_slots
                         .par_iter()
                         .fold(
-                            || (0usize, PayloadScanner::new(&custom_rules)),
+                            || (0usize, PayloadScanner::new_with_bundle(&custom_rules, has_agent_bundle)),
                             |(mut cnt, mut ps), &(path, slot)| {
                                 if let Some(bytes) = loaded_blobs[slot].as_deref() {
-                                    if !bytes.iter().take(512).any(|&b| b == 0) {
+                                    if let Some(text) = scanner::decode_text_bytes(bytes) {
                                         cnt += 1;
-                                        let text = String::from_utf8_lossy(bytes);
                                         ps.scan_file_text(path, &text);
                                     }
                                 }
@@ -942,13 +1092,12 @@ fn audit_quarantined_repo(
                         );
                     (cnt, findings_vec)
                 } else {
-                    let mut ps = PayloadScanner::new(&custom_rules);
+                    let mut ps = PayloadScanner::new_with_bundle(&custom_rules, has_agent_bundle);
                     let mut cnt = 0usize;
                     for &(path, slot) in &text_slots {
                         if let Some(bytes) = loaded_blobs[slot].as_deref() {
-                            if !bytes.iter().take(512).any(|&b| b == 0) {
+                            if let Some(text) = scanner::decode_text_bytes(bytes) {
                                 cnt += 1;
-                                let text = String::from_utf8_lossy(bytes);
                                 ps.scan_file_text(path, &text);
                             }
                         }
@@ -991,6 +1140,32 @@ fn audit_quarantined_repo(
     for (path, slot) in archive_slots {
         if let Some(bytes) = loaded_blobs[slot].as_deref() {
             findings.extend(inspect_archive(path, bytes));
+            findings.extend(crate::artifacts::inspect_archive_contents(path, bytes));
+        }
+    }
+    for (path, pyc_slot, source_slot) in bytecode_slots {
+        let Some(pyc_bytes) = loaded_blobs[pyc_slot].as_deref() else {
+            continue;
+        };
+        let source_bytes = source_slot.and_then(|slot| loaded_blobs[slot].as_deref());
+        let bytecode_findings =
+            crate::artifacts::inspect_bytecode_file(path, pyc_bytes, source_bytes);
+        if bytecode_findings.is_empty() {
+            findings.push(Finding {
+                layer: "surface".into(),
+                code: "BYTECODE_OR_WASM_IN_REPO".into(),
+                severity: Severity::Yellow,
+                title: format!(
+                    "Bytecode artifact committed in repo: {}",
+                    scanner::sanitize_for_agent(path, 100)
+                ),
+                detail: "Committed `.pyc`/`.pyo` artifact warrants review".into(),
+                file: Some(path.to_string()),
+                line: None,
+                snippet: None,
+            });
+        } else {
+            findings.extend(bytecode_findings);
         }
     }
     findings.extend(dependency_findings);
@@ -1022,6 +1197,33 @@ fn audit_quarantined_repo(
 
 const MAX_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARCHIVE_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+fn is_extended_archive_package(path: &str) -> bool {
+    [
+        ".docx", ".xlsx", ".pptx", ".odt", ".tar", ".tgz", ".gz",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
+}
+
+fn pyc_source_path_str(path: &str) -> Option<String> {
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir), name),
+        None => (None, path),
+    };
+    let lower = name.to_ascii_lowercase();
+    let base = if let Some(idx) = lower.find(".cpython-") {
+        &name[..idx]
+    } else if lower.ends_with(".pyc") || lower.ends_with(".pyo") {
+        &name[..name.len() - 4]
+    } else {
+        return None;
+    };
+    Some(match dir {
+        Some(dir) => format!("{dir}/{base}.py"),
+        None => format!("{base}.py"),
+    })
+}
 
 fn is_zip_package(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, ext)| {
