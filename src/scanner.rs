@@ -394,24 +394,12 @@ fn url_token_re() -> &'static ByteRegex {
     RE.get_or_init(|| ByteRegex::new(r#"(?i)https?://[^\s'"<>`)]+"#).unwrap())
 }
 
-fn is_trusted_installer_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    let extra = config::trusted_installer_domains_cached();
-    BUILTIN_TRUSTED_INSTALLER_DOMAINS
-        .iter()
-        .copied()
-        .chain(extra.iter().map(String::as_str))
-        .any(|domain| {
-            let domain = domain.trim();
-            !domain.is_empty()
-                && (host == domain
-                    || host
-                        .strip_suffix(domain)
-                        .is_some_and(|prefix| prefix.ends_with('.')))
-        })
+fn host_matches_installer_domain(host: &str, domain: &str) -> bool {
+    !domain.is_empty()
+        && (host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 fn url_is_trusted_installer(url: &str) -> bool {
@@ -419,7 +407,8 @@ fn url_is_trusted_installer(url: &str) -> bool {
         return false;
     }
     let rest = &url[8..];
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
     if authority.is_empty()
         || authority.contains('@')
         || authority.contains(':')
@@ -427,7 +416,41 @@ fn url_is_trusted_installer(url: &str) -> bool {
     {
         return false;
     }
-    is_trusted_installer_host(authority)
+    let host = authority.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if BUILTIN_TRUSTED_INSTALLER_DOMAINS
+        .iter()
+        .any(|domain| host_matches_installer_domain(&host, domain))
+    {
+        return true;
+    }
+    let path = rest[authority_end..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    let extra = config::trusted_installer_domains_cached();
+    for entry in extra.iter() {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((domain, prefix)) = entry.split_once('/') {
+            let prefix = prefix.trim_matches('/');
+            if !prefix.is_empty()
+                && host_matches_installer_domain(&host, domain)
+                && (path == prefix || path.starts_with(&format!("{prefix}/")))
+            {
+                return true;
+            }
+        } else if host_matches_installer_domain(&host, entry) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_defensive_quote_mention(line: &str, start: usize, end: usize) -> bool {
@@ -2384,7 +2407,9 @@ impl<'a> PayloadScanner<'a> {
                         && !is_make_warning_line(trimmed)
                         && !is_message_string_line(trimmed)
                 }) {
-                    let sev = if ctx.is_vendored_or_generated {
+                    let trusted_installer = surface == WorkspaceSurface::TaskRunner
+                        && line_uses_only_trusted_installer_urls(content);
+                    let sev = if ctx.is_vendored_or_generated || trusted_installer {
                         Severity::Yellow
                     } else {
                         Severity::Red

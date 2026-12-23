@@ -18,6 +18,8 @@ pub struct GithubRepoMeta {
     pub full_name: String,
     pub stars: u64,
     pub forks: u64,
+    #[serde(default)]
+    pub subscribers: u64,
     pub open_issues: u64,
     pub archived: bool,
     pub disabled: bool,
@@ -466,7 +468,31 @@ fn audit_quarantined_repo(
     let mut findings = Vec::new();
 
     // 1. GitHub reputation, server-observed push cooldown & star-farm checks
+    let star_burst = github_meta.as_ref().and_then(|meta| {
+        if meta.stars < STAR_BURST_MIN_STARS {
+            return None;
+        }
+        let token = github_api_token()?;
+        let owner = remote.owner.as_deref()?;
+        let repo = remote.repo.as_deref()?;
+        fetch_star_burst(owner, repo, meta.stars, &token)
+    });
     if let Some(ref meta) = github_meta {
+        if meta.stars < LOW_STAR_REPO_THRESHOLD {
+            findings.push(Finding {
+                layer: "reputation".into(),
+                code: "LOW_STAR_REPO".into(),
+                severity: Severity::Yellow,
+                title: format!(
+                    "Low GitHub reputation: repository has only {} star(s) (< {})",
+                    meta.stars, LOW_STAR_REPO_THRESHOLD
+                ),
+                detail: "Very low star count provides minimal independent community validation; AI agent recommendations of 0-2 star repositories are a common malware lure — review the author and code before running anything".into(),
+                file: None,
+                line: None,
+                snippet: None,
+            });
+        }
         if meta.disabled {
             findings.push(Finding {
                 layer: "reputation".into(),
@@ -535,16 +561,34 @@ fn audit_quarantined_repo(
                 }
             }
         }
-        if meta.stars >= 200 && (meta.age_days < 7.0 || (meta.forks == 0 && meta.age_days < 30.0)) {
+        if let Some(reason) = star_farm_reason(meta) {
             findings.push(Finding {
                 layer: "reputation".into(),
                 code: "STAR_FARM_SUSPECT".into(),
                 severity: Severity::Yellow,
                 title: format!(
-                    "Star-farm anomaly: ★{} with {} forks in {:.1} days",
-                    meta.stars, meta.forks, meta.age_days
+                    "Star-farm anomaly: ★{} forks={} watchers={} age={:.1}d",
+                    meta.stars, meta.forks, meta.subscribers, meta.age_days
                 ),
-                detail: "Abnormally high star velocity with very low age/forks is a common malware lure indicator".into(),
+                detail: reason,
+                file: None,
+                line: None,
+                snippet: None,
+            });
+        }
+        if let Some(burst) = star_burst {
+            findings.push(Finding {
+                layer: "reputation".into(),
+                code: "STAR_BURST_SUSPECT".into(),
+                severity: Severity::Yellow,
+                title: format!(
+                    "Stargazer burst anomaly: {} of latest {} stars arrived within 10 minutes",
+                    burst.max_10min, burst.sample_size
+                ),
+                detail: format!(
+                    "Sampled latest stargazers: {} star(s) within 1 minute and {} within 10 minutes — burst acquisition is consistent with purchased or farmed stars; review author and code carefully",
+                    burst.max_1min, burst.max_10min
+                ),
                 file: None,
                 line: None,
                 snippet: None,
@@ -1597,6 +1641,7 @@ fn parse_github_meta(val: &serde_json::Value, now: u64) -> Option<GithubRepoMeta
         full_name: val.get("full_name")?.as_str()?.to_string(),
         stars: val["stargazers_count"].as_u64().unwrap_or(0),
         forks: val["forks_count"].as_u64().unwrap_or(0),
+        subscribers: val["subscribers_count"].as_u64().unwrap_or(0),
         open_issues: val["open_issues_count"].as_u64().unwrap_or(0),
         archived: val["archived"].as_bool().unwrap_or(false),
         disabled: val["disabled"].as_bool().unwrap_or(false),
@@ -1611,6 +1656,145 @@ fn parse_github_meta(val: &serde_json::Value, now: u64) -> Option<GithubRepoMeta
     DateTime::parse_from_rfc3339(&meta.created_at).ok()?;
     meta.update_ages(now);
     Some(meta)
+}
+
+fn github_api_token() -> Option<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|token| !token.trim().is_empty())
+}
+
+const LOW_STAR_REPO_THRESHOLD: u64 = 10;
+const STAR_BURST_MIN_STARS: u64 = 50;
+
+/// Heuristic star-farm signals derived from one `/repos/{owner}/{repo}` response.
+/// Low forks and watchers relative to stars on a young repository are the classic bought-star
+/// signature; normal popular repositories grow forks and watchers alongside stars.
+fn star_farm_reason(meta: &GithubRepoMeta) -> Option<String> {
+    let stars = meta.stars;
+    let forks = meta.forks;
+    let subs = meta.subscribers;
+    let age = meta.age_days.max(0.0);
+    if stars < 50 {
+        return None;
+    }
+    if stars >= 200 && age < 7.0 {
+        return Some(format!(
+            "Abnormally high star velocity: {stars} stars in only {age:.1} days since repository creation"
+        ));
+    }
+    if stars >= 50 && age < 30.0 && forks <= 1 && subs <= 2 {
+        return Some(format!(
+            "{stars} stars in {age:.1} days with only {forks} fork(s) and {subs} watcher(s)"
+        ));
+    }
+    if stars >= 200
+        && age < 60.0
+        && forks.saturating_mul(30) < stars
+        && subs.saturating_mul(100) < stars
+    {
+        return Some(format!(
+            "{stars} stars vs only {forks} fork(s) and {subs} watcher(s) on a {age:.1}-day-old repo (abnormal star/fork/watch ratio)"
+        ));
+    }
+    if stars >= 300 && forks <= 2 && subs <= 2 {
+        return Some(format!(
+            "{stars} stars but only {forks} fork(s) and {subs} watcher(s) (extreme star/fork/watch mismatch)"
+        ));
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StarBurst {
+    sample_size: usize,
+    max_1min: usize,
+    max_10min: usize,
+}
+
+/// Detects bursts in stargazer timestamps: clusters of stars arriving within a minute or
+/// ten minutes are consistent with purchased/bot stars rather than organic growth.
+fn analyze_star_timestamp_burst(timestamps: &[i64]) -> Option<StarBurst> {
+    if timestamps.len() < 20 {
+        return None;
+    }
+    let mut ts = timestamps.to_vec();
+    ts.sort_unstable();
+    let max_in_window = |window: i64| -> usize {
+        let mut best = 0usize;
+        let mut left = 0usize;
+        for right in 0..ts.len() {
+            while ts[right].saturating_sub(ts[left]) > window {
+                left += 1;
+            }
+            best = best.max(right - left + 1);
+        }
+        best
+    };
+    let max_1min = max_in_window(60);
+    let max_10min = max_in_window(600);
+    if max_10min >= 25 || max_1min >= 8 {
+        Some(StarBurst {
+            sample_size: ts.len(),
+            max_1min,
+            max_10min,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_starred_timestamps(val: &serde_json::Value) -> Vec<i64> {
+    val.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let raw = item.get("starred_at")?.as_str()?;
+                    DateTime::parse_from_rfc3339(raw).ok().map(|d| d.timestamp())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn fetch_star_burst(owner: &str, repo: &str, stars: u64, token: &str) -> Option<StarBurst> {
+    if owner.is_empty() || repo.is_empty() || stars < STAR_BURST_MIN_STARS {
+        return None;
+    }
+    let last_page = stars.div_ceil(100).max(1);
+    let pages: Vec<u64> = if last_page > 1 {
+        vec![last_page, last_page - 1]
+    } else {
+        vec![last_page]
+    };
+    for page in pages {
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{repo}/stargazers?per_page=100&page={page}"
+        );
+        let req = github_http_agent()
+            .get(&url)
+            .set("User-Agent", "frisk-supply-chain-scanner")
+            .set("Accept", "application/vnd.github.star+json")
+            .set("Authorization", &format!("Bearer {}", token.trim()));
+        let response = match req.call() {
+            Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+            Err(_) => return None,
+        };
+        if response.status() != 200 {
+            return None;
+        }
+        let val = github_json(response)?;
+        let timestamps = parse_starred_timestamps(&val);
+        if let Some(burst) = analyze_star_timestamp_burst(&timestamps) {
+            return Some(burst);
+        }
+        if !timestamps.is_empty() {
+            return None;
+        }
+    }
+    None
 }
 
 fn github_cache_ttl(status: GithubStatus) -> Option<u64> {
@@ -1634,10 +1818,7 @@ fn fetch_github_meta(owner: &str, repo: &str) -> GithubLookup {
     {
         return GithubLookup::failed(GithubStatus::InvalidResponse);
     }
-    let token = ["GITHUB_TOKEN", "GH_TOKEN"]
-        .into_iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|token| !token.trim().is_empty());
+    let token = github_api_token();
     let cache_dir = if token.is_none() {
         config::config_dir()
             .ok()
@@ -1835,10 +2016,11 @@ mod tests {
         let fixture = json!({
             "full_name":"example/fork","created_at":"2026-01-01T00:00:00Z",
             "pushed_at":"2026-01-02T00:00:00Z","fork":true,"archived":true,
-            "size":42,"parent":{"full_name":"upstream/repo"}
+            "size":42,"subscribers_count":7,"parent":{"full_name":"upstream/repo"}
         });
         let mut meta = parse_github_meta(&fixture, now).unwrap();
         assert_eq!(meta.size_kb, Some(42));
+        assert_eq!(meta.subscribers, 7);
         assert_eq!(meta.parent_full_name.as_deref(), Some("upstream/repo"));
         assert!(meta.is_fork && meta.archived);
         let age = meta.age_days;
@@ -1897,5 +2079,46 @@ mod tests {
             assert!(is_zip_package(path), "{path}");
         }
         assert!(!is_zip_package("photo.png"));
+    }
+
+    #[test]
+    fn star_farm_and_stargazer_burst_heuristics() {
+        let meta = |stars, forks, subscribers, age_days| GithubRepoMeta {
+            full_name: "example/repo".into(),
+            stars,
+            forks,
+            subscribers,
+            open_issues: 0,
+            archived: false,
+            disabled: false,
+            is_fork: false,
+            parent_full_name: None,
+            size_kb: Some(10),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            pushed_at: None,
+            age_days,
+            pushed_age_hours: None,
+        };
+        assert_eq!(LOW_STAR_REPO_THRESHOLD, 10);
+        assert!(star_farm_reason(&meta(300, 1, 0, 5.0)).is_some());
+        assert!(star_farm_reason(&meta(1500, 10, 3, 20.0)).is_some());
+        assert!(star_farm_reason(&meta(800, 1, 0, 400.0)).is_some());
+        assert!(star_farm_reason(&meta(5000, 400, 120, 400.0)).is_none());
+        assert!(star_farm_reason(&meta(10, 0, 0, 1.0)).is_none());
+
+        let burst_ts: Vec<i64> = (0..40).map(|i| 1_700_000_000 + i).collect();
+        let burst = analyze_star_timestamp_burst(&burst_ts).expect("burst");
+        assert_eq!(burst.sample_size, 40);
+        assert_eq!(burst.max_1min, 40);
+        let spread_ts: Vec<i64> = (0..40).map(|i| 1_700_000_000 + i * 3600).collect();
+        assert!(analyze_star_timestamp_burst(&spread_ts).is_none());
+        assert!(analyze_star_timestamp_burst(&[1, 2, 3]).is_none());
+
+        let parsed = parse_starred_timestamps(&json!([
+            {"starred_at": "2026-01-01T00:00:00Z"},
+            {"starred_at": "invalid"},
+            {"starred_at": "2026-01-01T00:00:05Z"}
+        ]));
+        assert_eq!(parsed.len(), 2);
     }
 }

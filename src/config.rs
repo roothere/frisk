@@ -301,6 +301,7 @@ pub fn trusted_installer_domains_cached() -> Arc<Vec<String>> {
                 .map(|d| {
                     d.trim()
                         .trim_start_matches('.')
+                        .trim_end_matches('/')
                         .trim_end_matches('.')
                         .to_ascii_lowercase()
                 })
