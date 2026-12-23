@@ -47,6 +47,38 @@ impl GithubRepoMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GithubOwnerMeta {
+    pub login: String,
+    #[serde(rename = "type", default)]
+    pub account_type: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub public_repos: u64,
+    #[serde(default)]
+    pub followers: u64,
+    #[serde(default)]
+    pub following: u64,
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub blog: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub twitter_username: Option<String>,
+    pub age_days: f64,
+}
+
+impl GithubOwnerMeta {
+    fn update_age(&mut self, now: u64) {
+        self.age_days = DateTime::parse_from_rfc3339(&self.created_at)
+            .ok()
+            .map(|date| ((now as i64 - date.timestamp()).max(0) as f64) / 86_400.0)
+            .unwrap_or(999.0);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloneAuditReport {
     pub url: String,
     pub normalized_url: String,
@@ -61,6 +93,10 @@ pub struct CloneAuditReport {
     pub scanned_assets: usize,
     pub github_meta_status: String,
     pub github_meta: Option<GithubRepoMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_owner: Option<GithubOwnerMeta>,
+    #[serde(default)]
+    pub github_owner_status: String,
     pub risk: RiskLevel,
     pub findings: Vec<Finding>,
     pub deps_present: Vec<String>,
@@ -467,6 +503,15 @@ fn audit_quarantined_repo(
     let custom_rules = config::load_custom_rules_cached();
     let mut findings = Vec::new();
 
+    let (github_owner, github_owner_status) = if github_meta.is_some() {
+        match remote.owner.as_deref().map(fetch_github_owner) {
+            Some(lookup) => (lookup.owner, lookup.status.as_str().to_string()),
+            None => (None, "not_applicable".to_string()),
+        }
+    } else {
+        (None, "not_applicable".to_string())
+    };
+
     // 1. GitHub reputation, server-observed push cooldown & star-farm checks
     let star_burst = github_meta.as_ref().and_then(|meta| {
         if meta.stars < STAR_BURST_MIN_STARS {
@@ -588,6 +633,43 @@ fn audit_quarantined_repo(
                 detail: format!(
                     "Sampled latest stargazers: {} star(s) within 1 minute and {} within 10 minutes — burst acquisition is consistent with purchased or farmed stars; review author and code carefully",
                     burst.max_1min, burst.max_10min
+                ),
+                file: None,
+                line: None,
+                snippet: None,
+            });
+        }
+    }
+    if let Some(ref owner) = github_owner {
+        if owner_is_new(owner) {
+            findings.push(Finding {
+                layer: "reputation".into(),
+                code: "NEW_GITHUB_OWNER".into(),
+                severity: Severity::Yellow,
+                title: format!(
+                    "GitHub owner account `{}` is only {:.1} days old (< 30d)",
+                    owner.login, owner.age_days
+                ),
+                detail: format!(
+                    "{} account created {:.1} days ago (repos={}, followers={}, following={}); fresh owner accounts are a common burner/lure pattern, especially with 1-2 star repos recommended by AI agents",
+                    owner.account_type, owner.age_days, owner.public_repos, owner.followers, owner.following
+                ),
+                file: None,
+                line: None,
+                snippet: None,
+            });
+        } else if owner_profile_looks_empty(owner) {
+            findings.push(Finding {
+                layer: "reputation".into(),
+                code: "EMPTY_GITHUB_OWNER_PROFILE".into(),
+                severity: Severity::Yellow,
+                title: format!(
+                    "GitHub owner `{}` has a sparse/new profile (repos={}, followers={})",
+                    owner.login, owner.public_repos, owner.followers
+                ),
+                detail: format!(
+                    "Account is {:.1} days old with {} public repo(s), {} follower(s), {} following and no company/blog/twitter signal — throwaway accounts frequently front malware repositories",
+                    owner.age_days, owner.public_repos, owner.followers, owner.following
                 ),
                 file: None,
                 line: None,
@@ -1244,6 +1326,8 @@ fn audit_quarantined_repo(
         scanned_assets,
         github_meta_status,
         github_meta,
+        github_owner,
+        github_owner_status,
         risk,
         findings,
         deps_present,
@@ -1797,6 +1881,180 @@ fn fetch_star_burst(owner: &str, repo: &str, stars: u64, token: &str) -> Option<
     None
 }
 
+fn parse_github_owner(val: &serde_json::Value, now: u64) -> Option<GithubOwnerMeta> {
+    let mut owner = GithubOwnerMeta {
+        login: val.get("login")?.as_str()?.to_string(),
+        account_type: val["type"].as_str().unwrap_or("User").to_string(),
+        created_at: val.get("created_at")?.as_str()?.to_string(),
+        public_repos: val["public_repos"].as_u64().unwrap_or(0),
+        followers: val["followers"].as_u64().unwrap_or(0),
+        following: val["following"].as_u64().unwrap_or(0),
+        company: val["company"].as_str().map(str::to_owned),
+        blog: val["blog"].as_str().map(str::to_owned),
+        bio: val["bio"].as_str().map(str::to_owned),
+        twitter_username: val["twitter_username"].as_str().map(str::to_owned),
+        age_days: 0.0,
+    };
+    DateTime::parse_from_rfc3339(&owner.created_at).ok()?;
+    owner.update_age(now);
+    Some(owner)
+}
+
+fn owner_is_new(owner: &GithubOwnerMeta) -> bool {
+    owner.age_days < 30.0
+}
+
+fn owner_profile_looks_empty(owner: &GithubOwnerMeta) -> bool {
+    let blank = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or("").is_empty();
+    owner.followers == 0
+        && owner.following <= 2
+        && owner.public_repos <= 2
+        && owner.age_days < 180.0
+        && blank(&owner.company)
+        && blank(&owner.blog)
+        && blank(&owner.twitter_username)
+}
+
+#[derive(Serialize, Deserialize)]
+struct GithubOwnerLookup {
+    owner: Option<GithubOwnerMeta>,
+    status: GithubStatus,
+}
+
+impl GithubOwnerLookup {
+    fn failed(status: GithubStatus) -> Self {
+        Self {
+            owner: None,
+            status,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GithubOwnerCacheEntry {
+    key: String,
+    expires_at: u64,
+    lookup: GithubOwnerLookup,
+}
+
+fn github_cached_owner_path(dir: &Path, key: &str) -> PathBuf {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    dir.join(format!("owner-{:03}.json", hasher.finish() % 128))
+}
+
+fn github_owner_cache_ttl(status: GithubStatus) -> Option<u64> {
+    match status {
+        GithubStatus::Available => Some(21_600),
+        GithubStatus::NotFound => Some(300),
+        _ => None,
+    }
+}
+
+fn fetch_github_owner(owner: &str) -> GithubOwnerLookup {
+    if owner.is_empty()
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return GithubOwnerLookup::failed(GithubStatus::InvalidResponse);
+    }
+    let token = github_api_token();
+    let cache_dir = config::config_dir()
+        .ok()
+        .map(|dir| dir.join("github-owner-v1"));
+    let key = owner.to_ascii_lowercase();
+    let cache_path = cache_dir
+        .as_deref()
+        .map(|dir| github_cached_owner_path(dir, &key));
+    let now = unix_time();
+    if let Some(mut cached) = cache_path
+        .as_deref()
+        .and_then(read_meta_cache::<GithubOwnerCacheEntry>)
+    {
+        if let Some(ttl) = github_owner_cache_ttl(cached.lookup.status) {
+            if cached.key == key && (1..=ttl).contains(&cached.expires_at.saturating_sub(now)) {
+                if let Some(owner) = cached.lookup.owner.as_mut() {
+                    owner.update_age(now);
+                }
+                return cached.lookup;
+            }
+        }
+    }
+    let backoff_path = cache_dir.as_ref().map(|dir| dir.join("retry-after.json"));
+    if let Some(until) = backoff_path.as_deref().and_then(read_meta_cache::<u64>) {
+        if (1..=86_400).contains(&until.saturating_sub(now)) {
+            return GithubOwnerLookup::failed(GithubStatus::RateLimited);
+        }
+    }
+
+    let url = format!("https://api.github.com/users/{owner}");
+    let mut req = github_http_agent()
+        .get(&url)
+        .set("User-Agent", "frisk-supply-chain-scanner")
+        .set("Accept", "application/vnd.github+json");
+    if let Some(token) = token {
+        req = req.set("Authorization", &format!("Bearer {}", token.trim()));
+    }
+    let response = match req.call() {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+        Err(_) => return GithubOwnerLookup::failed(GithubStatus::Unavailable),
+    };
+    let now = unix_time();
+    let status = response.status();
+    let mut delay = github_rate_delay(
+        status,
+        response.header("retry-after"),
+        response.header("x-ratelimit-remaining"),
+        response.header("x-ratelimit-reset"),
+        "",
+        now,
+    );
+    let lookup = match status {
+        200 => match github_json(response).and_then(|val| parse_github_owner(&val, now)) {
+            Some(owner) => GithubOwnerLookup {
+                owner: Some(owner),
+                status: GithubStatus::Available,
+            },
+            None => GithubOwnerLookup::failed(GithubStatus::InvalidResponse),
+        },
+        401 => GithubOwnerLookup::failed(GithubStatus::Unauthorized),
+        403 | 429 => {
+            if delay.is_none() {
+                let body = github_json(response).unwrap_or_default();
+                delay = github_rate_delay(
+                    status,
+                    None,
+                    None,
+                    None,
+                    body["message"].as_str().unwrap_or(""),
+                    now,
+                );
+            }
+            GithubOwnerLookup::failed(if delay.is_some() {
+                GithubStatus::RateLimited
+            } else {
+                GithubStatus::Forbidden
+            })
+        }
+        404 => GithubOwnerLookup::failed(GithubStatus::NotFound),
+        _ => GithubOwnerLookup::failed(GithubStatus::HttpError),
+    };
+    if let (Some(path), Some(delay)) = (backoff_path, delay) {
+        write_meta_cache(&path, &now.saturating_add(delay));
+    }
+    if let (Some(path), Some(ttl)) = (cache_path, github_owner_cache_ttl(lookup.status)) {
+        let cached = GithubOwnerCacheEntry {
+            key,
+            expires_at: now.saturating_add(ttl),
+            lookup,
+        };
+        write_meta_cache(&path, &cached);
+        return cached.lookup;
+    }
+    lookup
+}
+
 fn github_cache_ttl(status: GithubStatus) -> Option<u64> {
     match status {
         GithubStatus::Available => Some(300),
@@ -2120,5 +2378,48 @@ mod tests {
             {"starred_at": "2026-01-01T00:00:05Z"}
         ]));
         assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn owner_metadata_and_account_age_heuristics() {
+        let base = 1_767_225_600i64;
+        let fixture = json!({
+            "login": "burner",
+            "type": "User",
+            "created_at": "2026-01-01T00:00:00Z",
+            "public_repos": 1,
+            "followers": 0,
+            "following": 0,
+            "company": null,
+            "blog": "",
+            "bio": null,
+            "twitter_username": null
+        });
+        let owner = parse_github_owner(&fixture, base as u64 + 5 * 86_400).unwrap();
+        assert_eq!(owner.login, "burner");
+        assert_eq!(owner.account_type, "User");
+        assert_eq!(owner.public_repos, 1);
+        assert!((owner.age_days - 5.0).abs() < 0.01, "{}", owner.age_days);
+        assert!(owner_is_new(&owner));
+        assert!(owner_profile_looks_empty(&owner));
+        assert!(parse_github_owner(&json!({"login": "x", "created_at": "bad"}), base as u64).is_none());
+
+        let established = parse_github_owner(
+            &json!({
+                "login": "established",
+                "type": "Organization",
+                "created_at": "2020-01-01T00:00:00Z",
+                "public_repos": 42,
+                "followers": 500,
+                "following": 3,
+                "company": "Acme",
+                "blog": "https://acme.example",
+                "twitter_username": "acme"
+            }),
+            base as u64,
+        )
+        .unwrap();
+        assert!(!owner_is_new(&established));
+        assert!(!owner_profile_looks_empty(&established));
     }
 }

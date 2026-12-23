@@ -516,6 +516,8 @@ fn compact_clone_report(r: &CloneAuditReport) -> Value {
         "scanned_assets": r.scanned_assets,
         "github_meta_status": r.github_meta_status,
         "github_meta": r.github_meta,
+        "github_owner_status": r.github_owner_status,
+        "github_owner": r.github_owner,
         "findings_count": r.findings.len(),
         "findings_grouped": group_findings_compact(&r.findings),
         "deps_present": r

@@ -544,6 +544,17 @@ pub fn print_clone_audit(report: &CloneAuditReport) {
             meta.full_name, meta.stars, meta.forks, meta.age_days, meta.is_fork, meta.archived
         );
     }
+    if let Some(owner) = &report.github_owner {
+        println!(
+            "  Owner:    {} ({})  account_age={:.1}d  repos={}  followers={}  following={}",
+            owner.login,
+            owner.account_type,
+            owner.age_days,
+            owner.public_repos,
+            owner.followers,
+            owner.following
+        );
+    }
     if report.findings.is_empty() {
         println!("  {}", "No security findings — clean quarantine.".green());
     } else {
