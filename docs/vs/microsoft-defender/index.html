@@ -30,7 +30,7 @@
         "headline": "frisk vs Microsoft Defender: Why Antivirus Alone Misses Malicious Git Repositories",
         "description": "Technical breakdown of five developer and AI-agent attack classes that pass endpoint antivirus cleanly and how frisk's --no-checkout quarantine catches them.",
         "datePublished": "2026-12-19",
-        "dateModified": "2026-12-19",
+        "dateModified": "2026-12-24",
         "author": { "@type": "Person", "name": "roothere", "url": "https://github.com/roothere" },
         "mainEntityOfPage": "https://roothere.github.io/frisk/vs/microsoft-defender/"
       }
@@ -87,17 +87,17 @@
           <tr>
             <td><strong>AI agent prompt injection &amp; hook hijacking</strong><br><code>SKILL.md</code>, <code>CLAUDE.md</code>, <code>.claude/</code> hooks, <code>.mcp.json</code>, invisible <code>U+E0042</code> Unicode Tags</td>
             <td><span class="badge badge-red">Missed</span><br>Plain Markdown/JSON is benign to OS antivirus</td>
-            <td><span class="badge badge-green">Blocked RED / YELLOW</span><br>Detects agent hook injection, yolo flags &amp; Unicode stego; strips control chars from denial output</td>
+            <td><span class="badge badge-green">Checked before checkout</span><br>Detects agent hook injection and hidden instructions. <code>YELLOW</code> handling depends on the command and hook mode.</td>
           </tr>
           <tr>
             <td><strong>Git &amp; GitHub supply-chain context</strong><br>2-day-old star-farmed repo, sudden <code>force push</code>, new unsigned author, OpenSSF <code>MAL-*</code></td>
             <td><span class="badge badge-red">Missed</span><br>No awareness of Git history or GitHub metadata</td>
-            <td><span class="badge badge-green">Detected</span><br>Server-observed <code>pushed_at</code> cooldown, 500-commit author history, OSV.dev batch check</td>
+            <td><span class="badge badge-green">Detected</span><br>GitHub push and owner metadata, star-count anomalies, pre-pull author history, and optional OSV.dev lookups</td>
           </tr>
           <tr>
             <td><strong>Lockfile &amp; ZIP archive tricks</strong><br>npm tarball package substitution, missing <code>integrity</code>, <code>file:../../</code> escape, ZipSlip <code>../</code></td>
             <td><span class="badge badge-yellow">Post-extract only</span><br>Only scans after extraction or execution</td>
-            <td><span class="badge badge-green">Blocked pre-checkout</span><br>11 lockfile formats + pure-Rust ZIP header audit without decompressing</td>
+            <td><span class="badge badge-green">Checked before checkout</span><br>Offline dependency checks and ZIP metadata checks; bounded content scans for supported archives</td>
           </tr>
           <tr>
             <td><strong>Known compiled Windows malware &amp; host EDR</strong><br>Signed/unsigned trojans, memory injection, ransomware behavior</td>

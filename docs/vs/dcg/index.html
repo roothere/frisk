@@ -30,7 +30,7 @@
         "headline": "frisk vs dcg vs pmg vs zizmor: Complete AI Coding Agent Security Stack",
         "description": "How frisk, dcg, pmg, zizmor, and snare cover complementary threat surfaces when running autonomous AI coding agents.",
         "datePublished": "2026-12-19",
-        "dateModified": "2026-12-19",
+        "dateModified": "2026-12-24",
         "author": { "@type": "Person", "name": "roothere", "url": "https://github.com/roothere" },
         "mainEntityOfPage": "https://roothere.github.io/frisk/vs/dcg/"
       }
@@ -144,10 +144,10 @@
 
     <h2>Recommended Layered Setup for AI Coding Agents</h2>
     <ol>
-      <li><strong>Inbound Git gate (<code>frisk</code>):</strong> Wire <code>frisk install-hooks --all-agents</code> so every third-party <code>git clone</code>, <code>gh repo clone</code>, and <code>git pull</code> passes 5-layer quarantine before files touch your disk.</li>
+      <li><strong>Inbound Git gate (<code>frisk</code>):</strong> <code>frisk install-hooks --all-agents</code> checks supported clone and update commands before they run. Clone audits use quarantine; pre-pull audits inspect incoming changes against local <code>HEAD</code>.</li>
       <li><strong>Destructive command gate (<code>dcg</code>):</strong> Keep <code>dcg</code> active alongside <code>frisk</code> so an agent cannot accidentally wipe uncommitted work or run destructive Git/SQL commands.</li>
       <li><strong>Package registry gate (<code>pmg</code>):</strong> Wrap untrusted <code>npm</code>, <code>pnpm</code>, <code>pip</code>, and <code>uv</code> installs with <code>pmg</code> to catch typosquatted and malicious registry packages after clone.</li>
-      <li><strong>CI workflow &amp; vulnerability scanners (<code>zizmor</code> + <code>osv-scanner</code>):</strong> Install them on <code>PATH</code> and enable <code>external_scanners = true</code> in <code>frisk</code> so they run automatically in parallel during quarantine audits.</li>
+      <li><strong>CI workflow &amp; vulnerability scanning:</strong> Enable <code>external_scanners = true</code> for native OSV.dev queries and workflow checks via <code>zizmor</code> when installed. Where supported, <code>osv-scanner</code> handles fallback inputs.</li>
       <li><strong>Runtime isolation:</strong> For high-risk untrusted code execution, combine these static gates with a container, devcontainer, or sandbox VM.</li>
     </ol>
 
