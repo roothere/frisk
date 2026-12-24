@@ -85,7 +85,7 @@
 
   <main class="wrap">
     <div class="hero-media">
-      <img src="assets/frisk-hero-dark.svg" alt="frisk — Pre-clone Git quarantine for AI coding agents" width="900" height="320">
+      <img src="assets/frisk-hero-dark.svg" alt="frisk: Audit Git repos before checkout" width="960" height="312">
     </div>
 
     <h1>Pre-Clone Git Quarantine &amp; MCP Security Gate for AI Coding Agents</h1>
@@ -132,7 +132,7 @@
     <h2 id="how-it-works">How frisk Quarantine Works</h2>
     <p>When an AI coding agent or developer invokes <code>git clone</code>, <code>gh repo clone</code>, <code>git pull</code>, <code>npm install owner/repo</code>, <code>npx skills add owner/repo</code>, <code>claude plugin marketplace add owner/repo</code>, or a GitHub archive download, <code>frisk</code> enforces four deterministic checkpoints before files ever enter your workspace:</p>
     <div class="hero-media">
-      <img src="assets/how-it-works.svg" alt="frisk quarantine architecture: Agent command to zero-alloc prefilter to --no-checkout 5-layer scan to GREEN allow or sanitized RED deny" width="900" height="390">
+      <img src="assets/how-it-works.svg" alt="Clone workflow: audit Git objects in a no-checkout quarantine, then report GREEN, YELLOW, or RED" width="960" height="284">
     </div>
     <ol>
       <li><strong>Raw-byte hook prefilter (~10 ms):</strong> 99.9% of everyday agent commands (<code>ls</code>, <code>rg</code>, <code>git status</code>, <code>cargo test</code>) pass straight through before Clap argument parsing or config I/O even run.</li>

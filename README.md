@@ -2,67 +2,45 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/frisk-hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/frisk-hero-light.svg">
-  <img alt="frisk — Pre-clone Git quarantine for AI agents" src="docs/assets/frisk-hero-dark.svg" width="900">
+  <img alt="frisk: Audit Git repos before checkout" src="docs/assets/frisk-hero-light.svg" width="900" height="293">
 </picture>
 
-<br><br>
-
 [![CI](https://github.com/roothere/frisk/actions/workflows/ci.yml/badge.svg)](https://github.com/roothere/frisk/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/roothere/frisk?color=8957e5)](https://github.com/roothere/frisk/releases)
+[![Release](https://img.shields.io/github/v/release/roothere/frisk?color=875810)](https://github.com/roothere/frisk/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-238636.svg)](LICENSE)
-[![Rust 1.80+](https://img.shields.io/badge/Rust-1.80%2B-1f6feb.svg)](Cargo.toml)
-[![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8957e5.svg)](llms.txt)
-
-<p>
-  <a href="https://roothere.github.io/frisk/">Website</a> ·
-  <a href="#try-it-in-5-seconds-offline">Offline Demo</a> ·
-  <a href="#how-it-works">How It Works</a> ·
-  <a href="#for-humans-cli--hooks">For Humans</a> ·
-  <a href="#for-ai-agents-mcp--llmstxt">For AI Agents</a> ·
-  <a href="docs/detections.md">Detections</a> ·
-  <a href="#how-frisk-compares">Compare</a> ·
-  <a href="#frequently-asked-questions">FAQ</a> ·
-  <a href="#install--verify">Install</a>
-</p>
-
-<img src="docs/assets/frisk-demo.gif" alt="Real frisk demo: clean control passes GREEN in 0.24s, hostile lure blocked RED with 6 findings, and Claude Code PreToolUse hook denies git -c core.sshCommand RCE" width="900">
-
-<sub><i>100% real terminal output from <code>frisk demo --offline</code> and <code>frisk hook --harness claude</code> — zero LLM required.</i></sub>
+[![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-386362.svg)](llms.txt)
 
 </div>
 
----
+# frisk — Git quarantine for AI coding agents
 
-# frisk — Pre-Clone Git Quarantine & MCP Security Gate for AI Coding Agents
+**frisk** audits untrusted Git repositories before checkout and scans incoming Git changes before a pull merges them. It ships one MIT-licensed Rust binary with a CLI, hooks for **7 coding agents**, and a built-in **MCP `2025-11-25`** server. The audits use system Git and deterministic rules, with no LLM required.
 
-**frisk** is a single-binary (~5.5 MB, MIT-licensed) Rust security gate that scans untrusted Git and GitHub repositories inside a `--no-checkout` quarantine before working-tree files touch your workspace. It intercepts risky `git clone`, `gh repo clone`, `git pull`, and VCS package installs across **7 AI coding harnesses** (Claude Code, Gemini CLI, Cursor, Codex CLI, Windsurf, GitHub Copilot CLI, Kiro CLI) and ships a built-in **MCP `2025-11-25`** server — passing normal shell commands in **~10 ms** and auditing local repositories in **~95 ms** with **zero LLM requirement**.
+**[Install](#install--verify)** · [Offline demo](#try-it-offline) · [CLI & hooks](#for-humans-cli--hooks) · [MCP](#for-ai-agents-mcp--llmstxt) · [Detection rules](docs/detections.md) · [Website](https://roothere.github.io/frisk/)
 
-- **`dcg`** stops AI coding agents from *destroying* your machine (`rm -rf`, `git reset --hard`).
-- **`frisk`** stops AI coding agents from *infecting* your machine (`git clone`, `gh repo clone`, `git fetch`/`pull`, `npm install owner/repo`, `npx skills add`, `claude plugin marketplace add`).
+> **`GREEN` means no known indicator was found.** It does not guarantee safety. See the [threat model](SECURITY.md).
 
-**Malicious AI skills & plugins (skills.sh trend):** `frisk` also intercepts skill/plugin installers, treats prompt-only droppers and credential/session theft inside `SKILL.md` and plugin command files as `RED`, blocks shell credential-exfiltration commands at runtime, and can audit, hash-lock, and verify already installed skills across all 7 harnesses (`frisk skills audit|lock|verify`).
+## Try It Offline
 
-> **Trust contract:** **`GREEN` means no known indicator was found — not that a repository is guaranteed safe.** `frisk` is a fast deterministic static/heuristic gate; pair it with OS isolation, `dcg`, and `pmg`. See [SECURITY.md](SECURITY.md).
-
----
-
-## Try It in 5 Seconds (Offline, Zero Config Changes)
-
-Before touching any agent settings, test `frisk` against inert local fixtures (nothing is executed, nothing is installed, temp directory auto-cleans):
+If `frisk` is installed, run its offline demo before changing any agent settings:
 
 ```bash
 frisk demo --offline
 ```
 
-It creates three temporary local Git repos (`demo-clean-lib`, `demo-hostile-lure` with `.vscode/tasks.json`, a disguised `.woff2` JS dropper, invisible `U+E0042` Unicode Tag smuggling in `SKILL.md`, and `npm postinstall` `curl | sh`; plus `demo-skill-lure` with only a prompt-only malicious `SKILL.md`), scans all three inside `--no-checkout` quarantine, and shows the exact verdicts.
+It scans three temporary Git repositories: a clean control, a repo with suspicious IDE and package files, and a prompt-only skill lure. The fixtures are inert and the temporary directory is cleaned up automatically.
 
----
+<details>
+<summary>Watch the recorded terminal demo</summary>
+
+<img src="docs/assets/frisk-demo.gif" alt="Terminal recording of a clean fixture passing the audit and a suspicious fixture and command being blocked" width="900">
+
+</details>
 
 ## How It Works
 
 <div align="center">
-  <img src="docs/assets/how-it-works.svg" alt="How frisk works: Agent command -> raw-byte prefilter -> no-checkout quarantine 5-layer scan -> GREEN allow or RED sanitized deny" width="900">
+  <img src="docs/assets/how-it-works.svg" alt="Clone workflow: audit Git objects in a no-checkout quarantine, then report GREEN, YELLOW, or RED" width="900" height="266">
 </div>
 
 In plain English:
