@@ -734,7 +734,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
         return None;
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| {
             if little_endian {
                 u16::from_le_bytes([c[0], c[1]])
@@ -755,7 +755,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
 
 fn decode_utf32(bytes: &[u8], little_endian: bool) -> Option<String> {
     let mut out = String::new();
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let cp = if little_endian {
             u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
         } else {
@@ -797,11 +797,11 @@ fn decode_base64_token(token: &str) -> Option<Vec<u8>> {
 
 fn decode_hex_token(token: &str) -> Option<Vec<u8>> {
     let bytes = token.as_bytes();
-    if bytes.len() < 32 || bytes.len() % 2 != 0 {
+    if bytes.len() < 32 || !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0.iter() {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
@@ -1523,7 +1523,7 @@ impl<'a> PayloadScanner<'a> {
                 .bytes()
                 .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'=');
         let is_hex_only = trimmed.len() >= 40
-            && trimmed.len() % 2 == 0
+            && trimmed.len().is_multiple_of(2)
             && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
         if is_b64_only || is_hex_only {
             if self.ai_b64_block.is_empty() {
@@ -1573,7 +1573,7 @@ impl<'a> PayloadScanner<'a> {
             let has_digit = token.bytes().any(|c| c.is_ascii_digit());
             let has_upper = token.bytes().any(|c| c.is_ascii_uppercase());
             if token.len() >= 80
-                && token.len() % 2 == 0
+                && token.len().is_multiple_of(2)
                 && token.bytes().all(|c| c.is_ascii_hexdigit())
             {
                 if let Some(decoded) = decode_hex_token(token) {
@@ -1597,7 +1597,7 @@ impl<'a> PayloadScanner<'a> {
             return;
         }
         let start = self.ai_b64_start_line;
-        if block.bytes().all(|b| b.is_ascii_hexdigit()) && block.len() % 2 == 0 {
+        if block.bytes().all(|b| b.is_ascii_hexdigit()) && block.len().is_multiple_of(2) {
             if let Some(decoded) = decode_hex_token(&block) {
                 self.scan_decoded_ai_blob(file, start, &decoded);
             }
@@ -3475,7 +3475,9 @@ fn run_range_scan_pipeline(
             }
             if is_checkable_asset_ext(&cf.path) && asset_indices.len() < MAX_ASSETS_TO_CHECK {
                 asset_indices.push(ci);
-                continue;
+                if !cf.path.to_ascii_lowercase().ends_with(".scr") {
+                    continue;
+                }
             }
             let mk_spec = || {
                 cf.new_oid
@@ -3778,6 +3780,7 @@ fn is_high_priority_diff_path(path: &str) -> bool {
         || low.ends_with(".ps1")
         || low.ends_with(".bat")
         || low.ends_with(".cmd")
+        || low.ends_with(".scr")
         || low.ends_with(".py")
         || low.ends_with(".js")
         || low.ends_with(".mjs")
@@ -4197,7 +4200,7 @@ pub fn is_checkable_asset_ext(path: &str) -> bool {
     let bytes = path.as_bytes();
     const EXTS: &[&[u8]] = &[
         b".woff2", b".woff", b".ttf", b".otf", b".png", b".jpg", b".jpeg", b".gif", b".webp",
-        b".ico", b".pdf",
+        b".ico", b".pdf", b".scr",
     ];
     EXTS.iter().any(|ext| {
         bytes.len() >= ext.len() && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext)
@@ -4205,6 +4208,31 @@ pub fn is_checkable_asset_ext(path: &str) -> bool {
 }
 
 pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
+    let low = path.to_ascii_lowercase();
+    if low.ends_with(".scr") {
+        if !has_native_binary_magic(bytes) {
+            return None;
+        }
+        let low_risk = is_benign_binary_context_path(&low);
+        return Some(Finding {
+            layer: "surface".into(),
+            code: "COMPILED_BINARY_IN_REPO".into(),
+            severity: if low_risk {
+                Severity::Yellow
+            } else {
+                Severity::Red
+            },
+            title: format!(
+                "Compiled binary committed directly in repo: {}",
+                sanitize_for_agent(path, 100)
+            ),
+            detail: "Opaque executables inside source repositories are a primary dropper vector"
+                .into(),
+            file: Some(path.to_string()),
+            line: None,
+            snippet: None,
+        });
+    }
     if bytes.len() < 16 {
         return None;
     }
@@ -4213,7 +4241,6 @@ pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
         return None;
     }
 
-    let low = path.to_ascii_lowercase();
     let valid_magic = if low.ends_with(".woff2") {
         bytes.starts_with(b"wOF2")
     } else if low.ends_with(".woff") {
@@ -4245,11 +4272,7 @@ pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
     }
 
     // Check if disguised payload is a native executable (PE / ELF / Mach-O / shebang)
-    let is_exec_bin = bytes.starts_with(b"MZ")
-        || bytes.starts_with(b"\x7FELF")
-        || bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
-        || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
-        || bytes.starts_with(b"#!");
+    let is_exec_bin = has_native_binary_magic(bytes) || bytes.starts_with(b"#!");
 
     if is_exec_bin {
         return Some(Finding {
@@ -4303,6 +4326,15 @@ pub fn inspect_asset_bytes(path: &str, bytes: &[u8]) -> Option<Finding> {
     }
 
     None
+}
+
+fn has_native_binary_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"MZ")
+        || bytes.starts_with(b"\x7FELF")
+        || bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || bytes.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+        || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
 }
 
 /// Deduplicates `(code, file)` while ALWAYS upgrading to a higher severity if a Red hit follows a Yellow hit.
@@ -4538,7 +4570,7 @@ pub fn is_build_or_ci_surface(path_low: &str, file_name: &str) -> bool {
 }
 
 pub fn is_native_compiled_binary(path_low: &str) -> bool {
-    [".exe", ".dll", ".so", ".dylib", ".scr", ".msi", ".node"]
+    [".exe", ".dll", ".so", ".dylib", ".msi", ".node"]
         .iter()
         .any(|ext| path_low.ends_with(ext))
 }
@@ -4628,7 +4660,7 @@ pub fn detect_dep_manifests(changed: &[ChangedFile]) -> Vec<String> {
 
 fn is_script_or_code_ext(path_low: &str) -> bool {
     [
-        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".ps1", ".rb",
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".ps1", ".scr", ".rb",
         ".php", ".rs", ".go", ".cs", ".lua", ".pl", ".gradle", ".kts", ".nix",
     ]
     .iter()
@@ -5459,6 +5491,15 @@ args = ["./server.js"]"#, "AGENT_HOOK_INJECTION"),
         let real_font = b"wOF2\x00\x01\x00\x00\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00";
         assert!(inspect_asset_bytes("public/fonts/inter.woff2", real_font).is_none());
 
+        assert!(inspect_asset_bytes("assets/editor.scr", b"this is a text fixture").is_none());
+        let mut pe_file = b"MZ".to_vec();
+        pe_file.extend_from_slice(&[0; 32]);
+        let binary_finding = inspect_asset_bytes("assets/editor.scr", &pe_file).unwrap();
+        assert_eq!(binary_finding.code, "COMPILED_BINARY_IN_REPO");
+        assert_eq!(binary_finding.severity, Severity::Red);
+        assert!(inspect_asset_bytes("tests/fixtures/editor.scr", &pe_file)
+            .is_some_and(|finding| finding.severity == Severity::Yellow));
+
         // Exhaustive boundary equivalence test for 24-byte-strided `has_offscreen_padding`
         fn naive_padding(bytes: &[u8]) -> bool {
             let (mut sp, mut tb) = (0usize, 0usize);
@@ -5482,7 +5523,7 @@ args = ["./server.js"]"#, "AGENT_HOOK_INJECTION"),
             for len in [23, 24, 25, 119, 120, 121] {
                 for ch in *b" \t" {
                     let mut buf = vec![b'x'; offset];
-                    buf.extend(std::iter::repeat(ch).take(len));
+                    buf.extend(std::iter::repeat_n(ch, len));
                     buf.extend_from_slice(b"eval(1)");
                     assert_eq!(
                         has_offscreen_padding(&buf),
@@ -5493,12 +5534,12 @@ args = ["./server.js"]"#, "AGENT_HOOK_INJECTION"),
             }
             // Mixed 119 spaces immediately followed by 24 tabs and vice versa
             let mut mixed = vec![b'a'; offset];
-            mixed.extend(std::iter::repeat(b' ').take(119));
-            mixed.extend(std::iter::repeat(b'\t').take(24));
+            mixed.extend(std::iter::repeat_n(b' ', 119));
+            mixed.extend(std::iter::repeat_n(b'\t', 24));
             assert_eq!(has_offscreen_padding(&mixed), naive_padding(&mixed));
             let mut mixed2 = vec![b'a'; offset];
-            mixed2.extend(std::iter::repeat(b' ').take(119));
-            mixed2.extend(std::iter::repeat(b'\t').take(23));
+            mixed2.extend(std::iter::repeat_n(b' ', 119));
+            mixed2.extend(std::iter::repeat_n(b'\t', 23));
             assert_eq!(has_offscreen_padding(&mixed2), naive_padding(&mixed2));
         }
     }

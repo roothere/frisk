@@ -141,7 +141,7 @@ Full rule catalog with examples and rule codes: **[docs/detections.md](docs/dete
 
 `frisk` checks both skill instructions and bundled files, including prompt-only requests to download scripts or access credentials:
 
-- **Install gate (hook):** intercepts `npx`/`bunx`/`pnpm dlx`/`npm exec skills add|install`, `claude plugin marketplace add`, and `gemini extensions install`; normalizes `owner/repo`, `owner/repo@skill`, GitHub tree URLs, and `https://skills.sh/<owner>/<repo>/<skill>` to a quarantine repo audit. `RED` blocks; `FRESH_GITHUB_REPO` / `RECENT_PUSH_COOLDOWN` / `LOW_STAR_REPO` / `NEW_GITHUB_OWNER` / `EMPTY_GITHUB_OWNER_PROFILE` / `STAR_FARM_SUSPECT` / `STAR_BURST_SUSPECT` / truncated scans block for skill installs; benign `AI_AGENT_CONFIG_PRESENT` alone does not.
+- **Install gate (hook):** intercepts `npx`/`bunx`/`pnpm dlx`/`npm exec skills add|install`, `claude plugin marketplace add`, and `gemini extensions install`; normalizes `owner/repo`, `owner/repo@skill`, GitHub tree URLs, and `https://skills.sh/<owner>/<repo>/<skill>` to a quarantine repo audit. `RED` blocks. `FRESH_GITHUB_REPO`, suspected star farming/bursts, and incomplete scans also block in default mode. Low-star, new/sparse-owner, and recent-push `YELLOW` findings are reported but do not block by themselves; `--strict` blocks other `YELLOW` findings too.
 - **Strict AI instruction scanning:** primary skill/plugin instruction files (`SKILL.md`, `commands/*.md`, `agents/*.md`, plugin manifests and hooks) keep dropper and credential-harvest patterns at `RED`; bundle reference docs are scanned as `YELLOW` context. Legitimate HTTPS `curl | sh` lines whose URLs all point to a built-in vendor installer domain (rustup, bun, astral, docker, unity, claude.ai, etc.) or to your local `[policy] trusted_installer_domains` list downgrade to `YELLOW`; lookalike domains, `http://`, mixed URLs, and unknown hosts stay `RED`.
 - **Scanner-bypass hardening:** decodes UTF-16/UTF-32 and BOM-prefixed `SKILL.md` files (binary/NUL-obfuscated AI instruction files become `UNSUPPORTED_ENCODING` `RED` instead of being skipped), reconstructs split-line/single-word instructions, decodes base64/hex instruction blobs (`ENCODED_HIDDEN_INSTRUCTION`), detects multilingual and concealment/stealth directives, scans bounded archive contents (ZIP/WHL/DOCX/XLSX/PPTX/ODT/TAR/TGZ and nested archives with virtual `outer!/member` paths), and flags poisoned or orphan `.pyc` bytecode (`BYTECODE_POISONING`).
 - **Installed-skill lifecycle:** `frisk skills audit --installed` scans `~/.claude/skills`, `~/.agents/skills`, `.cursor`, `.codex`, `.gemini`, `.opencode`, `.kiro`, `.roo`, `.windsurf`, and `~/.claude/plugins` (and project-local equivalents); `frisk skills lock --installed` records SHA-256 hashes in `~/.config/frisk/skills-ledger.json`; `frisk skills verify` flags modified, missing, or unverified skills.
@@ -207,13 +207,13 @@ Download your platform archive and `SHA256SUMS.txt` from [GitHub Releases](https
 
 ```bash
 # Linux (x86_64 GNU example)
-sha256sum frisk-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum frisk-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
 
 # macOS (Apple Silicon example)
-shasum -a 256 frisk-v0.3.0-aarch64-apple-darwin.tar.gz
+shasum -a 256 frisk-v0.4.0-aarch64-apple-darwin.tar.gz
 
 # Windows (PowerShell)
-Get-FileHash frisk-v0.3.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash frisk-v0.4.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
 ### Option 3 — Build from Source

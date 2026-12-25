@@ -168,7 +168,7 @@ fn inspect_member(
         // smuggling binaries are suspicious.
         return;
     }
-    let executable_ext = [".exe", ".msi", ".scr", ".node"]
+    let executable_ext = [".exe", ".msi", ".node"]
         .iter()
         .any(|ext| name_low.ends_with(ext))
         || (office_container
@@ -260,7 +260,7 @@ fn push_finding_dedup(findings: &mut Vec<Finding>, f: Finding) {
 }
 
 fn is_native_binary_ext(name_low: &str) -> bool {
-    [".exe", ".dll", ".so", ".dylib", ".msi", ".node", ".scr"]
+    [".exe", ".dll", ".so", ".dylib", ".msi", ".node"]
         .iter()
         .any(|ext| name_low.ends_with(ext))
 }
@@ -344,7 +344,7 @@ fn parse_zip_entries(bytes: &[u8]) -> Vec<ZipRawEntry<'_>> {
     if count > MAX_ARCHIVE_MEMBERS
         || cd_offset
             .checked_add(cd_size)
-            .map_or(true, |end| end > eocd)
+            .is_none_or(|end| end > eocd)
     {
         return out;
     }

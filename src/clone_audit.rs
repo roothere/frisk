@@ -848,7 +848,9 @@ fn audit_quarantined_repo(
             && scanner::is_checkable_asset_ext(&e.path)
         {
             selected_assets.push(e);
-            continue;
+            if !path_low.ends_with(".scr") {
+                continue;
+            }
         }
 
         let is_build_ci = scanner::is_build_or_ci_surface(&path_low, file_name)
@@ -922,6 +924,11 @@ fn audit_quarantined_repo(
         budgeted_bytes = next;
         selected_text.push(entry);
     }
+    // A selected .scr blob is inspected with its full content instead of reading its prefix twice.
+    selected_assets.retain(|asset| {
+        !asset.path.to_ascii_lowercase().ends_with(".scr")
+            || !selected_text.iter().any(|text| text.path == asset.path)
+    });
 
     // Build ONE deduplicated request list for `git cat-file --batch`:
     //   idx 0 = "HEAD" commit object (replaces separate `git log -1` subprocess!)
@@ -1162,6 +1169,9 @@ fn audit_quarantined_repo(
     // bytes: decodeable UTF-16/32 is handled by the scanner; unreadable ones become RED.
     for &(path, slot) in &text_slots {
         if let Some(bytes) = loaded_blobs[slot].as_deref() {
+            if path.to_ascii_lowercase().ends_with(".scr") {
+                inspect_clone_asset(path, bytes, &mut findings);
+            }
             if scanner::decode_text_bytes(bytes).is_none() {
                 let low = scanner::normalize_path_lower(path);
                 let file_name = low.rsplit('/').next().unwrap_or(&low);
@@ -2196,6 +2206,7 @@ fn priority_for_normalized(
     {
         1
     } else if low.ends_with(".sh")
+        || low.ends_with(".scr")
         || low.ends_with(".ps1")
         || low.ends_with(".bat")
         || low.ends_with(".cmd")
@@ -2234,7 +2245,7 @@ fn is_scannable_text_normalized(
         ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".ps1",
         ".bat", ".cmd", ".vbs", ".rb", ".php", ".go", ".rs", ".cs", ".csproj", ".targets",
         ".props", ".gradle", ".kts", ".nix", ".lua", ".pl", ".svg", ".json", ".toml", ".yml",
-        ".yaml", ".md", ".txt", ".env", ".ini", ".cfg",
+        ".yaml", ".md", ".txt", ".env", ".ini", ".cfg", ".scr",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))

@@ -1565,12 +1565,8 @@ fn make_deny_outcome(harness: Harness, reason: &str) -> HookOutcome {
 
 const SKILL_INSTALL_HARD_YELLOW: &[&str] = &[
     "FRESH_GITHUB_REPO",
-    "RECENT_PUSH_COOLDOWN",
     "STAR_FARM_SUSPECT",
     "STAR_BURST_SUSPECT",
-    "LOW_STAR_REPO",
-    "NEW_GITHUB_OWNER",
-    "EMPTY_GITHUB_OWNER_PROFILE",
     "PARTIAL_SCAN_TRUNCATED",
     "OVERSIZED_HIGH_RISK_FILE",
     "MISSING_BLOB_CONTENT",
@@ -3122,7 +3118,7 @@ fn decode_ps_encoded_command(b64: &str) -> Option<String> {
     let bytes = decode_base64_simple(b64)?;
     if bytes.len() >= 2 && bytes.len() % 2 == 0 {
         let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16(&u16s).ok()
@@ -3133,7 +3129,7 @@ fn decode_ps_encoded_command(b64: &str) -> Option<String> {
 
 fn decode_base64_simple(input: &str) -> Option<Vec<u8>> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -3147,7 +3143,7 @@ fn decode_base64_simple(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));

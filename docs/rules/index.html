@@ -44,7 +44,7 @@
       <a class="brand" href="../">
         <img src="../assets/icon.svg" alt="" width="28" height="28">
         <span>frisk</span>
-        <span class="ver-pill">v0.3.0</span>
+        <span class="ver-pill">v0.4.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="../">Overview</a>
@@ -75,11 +75,11 @@
         <tbody>
           <tr><td><code>DISABLED_GITHUB_REPO</code></td><td><span class="badge badge-red">RED</span></td><td>GitHub API reports <code>disabled: true</code></td></tr>
           <tr><td><code>COOLING_PERIOD</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Incoming commit timestamp newer than <code>cooldown_hours</code> (default 72h)</td></tr>
-          <tr><td><code>RECENT_PUSH_COOLDOWN</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Server-observed GitHub <code>pushed_at</code> within the cooldown for a repository younger than 365 days</td></tr>
+          <tr><td><code>RECENT_PUSH_COOLDOWN</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Server-observed GitHub <code>pushed_at</code> within the cooldown for a repository younger than 365 days; warning only for skill installs</td></tr>
           <tr><td><code>FRESH_GITHUB_REPO</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>GitHub repo age under 7 days</td></tr>
-          <tr><td><code>LOW_STAR_REPO</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Fewer than 10 GitHub stars (minimal community validation; common AI-agent malware lure)</td></tr>
-          <tr><td><code>NEW_GITHUB_OWNER</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Repository owner GitHub account younger than 30 days</td></tr>
-          <tr><td><code>EMPTY_GITHUB_OWNER_PROFILE</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Owner younger than 180d with ≤2 repos, 0 followers, ≤2 following, no company/blog/twitter</td></tr>
+          <tr><td><code>LOW_STAR_REPO</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Fewer than 10 GitHub stars (warning only for skill installs)</td></tr>
+          <tr><td><code>NEW_GITHUB_OWNER</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Repository owner GitHub account younger than 30 days (warning only for skill installs)</td></tr>
+          <tr><td><code>EMPTY_GITHUB_OWNER_PROFILE</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Owner younger than 180d with ≤2 repos, 0 followers, ≤2 following, no company/blog/twitter (warning only for skill installs)</td></tr>
           <tr><td><code>STAR_FARM_SUSPECT</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>Unusually high star counts for a repository's age or its fork and watcher counts. See the Markdown reference below for exact thresholds.</td></tr>
           <tr><td><code>STAR_BURST_SUSPECT</code></td><td><span class="badge badge-yellow">YELLOW</span></td><td>At least 25 stars in 10 minutes or 8 in 1 minute in a sample of at least 20 timestamps. Requires a GitHub token and a repository with at least 50 stars.</td></tr>
           <tr><td><code>ARCHIVED_GITHUB_REPO</code></td><td><span class="badge badge-blue">INFO</span></td><td>GitHub API marks repository archived / read-only</td></tr>
@@ -143,7 +143,7 @@
 
   <footer>
     <div class="wrap footer-row">
-      <div>frisk v0.3.0 · MIT License · <a href="../">Overview</a></div>
+      <div>frisk v0.4.0 · MIT License · <a href="../">Overview</a></div>
       <div class="footer-links">
         <a href="https://github.com/roothere/frisk">GitHub</a>
         <a href="../llms.txt">llms.txt</a>
